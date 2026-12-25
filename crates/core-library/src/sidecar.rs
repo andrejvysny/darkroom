@@ -106,16 +106,52 @@ pub fn validate(sc: &Sidecar, expected_hash: &str) -> Result<(), LibError> {
     }
 }
 
-/// A missing file is the only case where a new mirror may be created without
-/// checking the old contents. Never replace a foreign or future recovery file.
-pub fn check_destination(path: &Path, next: &Sidecar) -> Result<(), LibError> {
-    if let Some(old) = read_checked(path)? {
-        validate(&old, &next.content_hash)?;
-        if old.develop.is_some() && next.develop.is_none() {
-            return Err(LibError::Other("Existing sidecar has adjustments missing from the catalog. Recover them before writing.".into()));
+/// Keep the validated file open across staging. A second worker may have
+/// already published exactly this state, including on a restart after a crash.
+pub enum Destination {
+    Vacant,
+    Current(crate::trash::FileIdentity),
+    Replace(crate::trash::FileIdentity),
+}
+
+impl Destination {
+    /// Complete a checked write. A false result means the destination changed
+    /// during staging. Dropping the owned temporary also cleans up on retry.
+    pub fn publish(self, path: &Path, staged: Option<tempfile::TempPath>) -> std::io::Result<bool> {
+        match (self, staged) {
+            (Self::Current(file), None) => return Ok(file.matches(path)),
+            (Self::Replace(file), Some(part)) if file.matches(path) => {
+                part.persist(path).map_err(|e| e.error)?;
+            }
+            (Self::Vacant, Some(part)) => match part.persist_noclobber(path) {
+                Ok(()) => {}
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+                Err(e) => return Err(e.error),
+            },
+            _ => return Ok(false),
         }
+        Ok(true)
     }
-    Ok(())
+}
+
+pub fn check_destination(path: &Path, next: &Sidecar) -> Result<Destination, LibError> {
+    let identity = match crate::trash::FileIdentity::capture(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Destination::Vacant),
+        Err(e) => return Err(e.into()),
+    };
+    let mut old = read_checked(path)?
+        .ok_or_else(|| LibError::Other("Sidecar changed during validation".into()))?;
+    validate(&old, &next.content_hash)?;
+    if old.develop.is_some() && next.develop.is_none() {
+        return Err(LibError::Other("Existing sidecar has adjustments missing from the catalog. Recover them before writing.".into()));
+    }
+    old.updated_at = next.updated_at;
+    Ok(if old == *next {
+        Destination::Current(identity)
+    } else {
+        Destination::Replace(identity)
+    })
 }
 
 fn read_checked(path: &Path) -> Result<Option<Sidecar>, LibError> {
@@ -231,17 +267,22 @@ pub fn write_staged(w: &SidecarWrite) -> Result<(), LibError> {
 }
 
 fn write_to_path(path: &Path, sc: &Sidecar) -> Result<(), LibError> {
-    let staged = SidecarWrite {
-        path: staging_path(path),
-        sidecar: sc.clone(),
+    let destination = check_destination(path, sc)?;
+    let staged = if matches!(destination, Destination::Current(_)) {
+        None
+    } else {
+        let staged = SidecarWrite {
+            path: staging_path(path),
+            sidecar: sc.clone(),
+        };
+        write_staged(&staged)?;
+        Some(tempfile::TempPath::try_from_path(staged.path)?)
     };
-    write_staged(&staged)?;
-    let result = check_destination(path, sc)
-        .and_then(|()| std::fs::rename(&staged.path, path).map_err(Into::into));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&staged.path);
+    if destination.publish(path, staged)? {
+        Ok(())
+    } else {
+        Err(LibError::Other("Sidecar changed during publication".into()))
     }
-    result
 }
 
 /// Gather + atomically write `image_id`'s sidecar next to its RAW. Callers treat this as best-effort

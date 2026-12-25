@@ -426,3 +426,50 @@ fn replacement_before_watcher_notification_never_receives_old_sidecar() {
     assert!(f.sidecar("shot.cr3").is_none());
     assert_no_publication(&f);
 }
+
+#[test]
+fn second_worker_acknowledges_current_mirror_without_rewriting() {
+    let f = Fix::new("duplicate");
+    let id = f.insert_image(7, "photo.cr3");
+    f.set_stars(id, 5);
+    let first = write_one(&f.gate, &f.db, id, &production_write, &|| {}).unwrap();
+    assert!(matches!(first, SidecarOutcome::Written));
+    let path = core_library::sidecar::sidecar_path(&f.path("photo.cr3"));
+    let old = core_library::trash::FileIdentity::capture(&path).unwrap();
+    let next = write_one(&f.gate, &f.db, id, &|_| panic!("duplicate staging"), &|| {}).unwrap();
+    assert!(matches!(next, SidecarOutcome::Written));
+    assert!(old.matches(&path));
+}
+
+#[test]
+fn file_arriving_or_replaced_during_staging_is_preserved() {
+    for existing in [false, true] {
+        let f = Fix::new("sidecar-race");
+        let id = f.insert_image(7, "photo.cr3");
+        let path = core_library::sidecar::sidecar_path(&f.path("photo.cr3"));
+        if existing {
+            f.set_stars(id, 1);
+            let first = write_one(&f.gate, &f.db, id, &production_write, &|| {}).unwrap();
+            assert!(matches!(first, SidecarOutcome::Written));
+        }
+        f.set_stars(id, 5);
+        let incoming = br#"{"version":999,"develop":"future edits"}"#;
+        let outcome = write_one(&f.gate, &f.db, id, &production_write, &|| {
+            if existing {
+                std::fs::rename(&path, f.dir().join("previous")).unwrap();
+            }
+            std::fs::write(&path, incoming).unwrap();
+        })
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            SidecarOutcome::Retry | SidecarOutcome::Failed(_)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), incoming);
+        assert!(std::fs::read_dir(f.dir()).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
+    }
+}
