@@ -4,7 +4,7 @@
 //!
 //! - Write path: every mutating command re-emits the affected image's sidecar (best-effort, atomic).
 //! - Read path: indexing a fresh/blank row (incl. a full rebuild) hydrates its sidecar back into the
-//!   catalog. An explicit "rebuild from sidecars" force-applies every sidecar.
+//!   catalog. Rebuild also preserves catalog changes and pending mirror intents.
 //!
 //! The develop params are stored as opaque JSON (the `edits.params` blob). The model validates
 //! support before applying or rewriting them. No conversion to a different process version.
@@ -108,9 +108,12 @@ pub fn validate(sc: &Sidecar, expected_hash: &str) -> Result<(), LibError> {
 
 /// A missing file is the only case where a new mirror may be created without
 /// checking the old contents. Never replace a foreign or future recovery file.
-pub fn check_destination(path: &Path, expected_hash: &str) -> Result<(), LibError> {
+pub fn check_destination(path: &Path, next: &Sidecar) -> Result<(), LibError> {
     if let Some(old) = read_checked(path)? {
-        validate(&old, expected_hash)?;
+        validate(&old, &next.content_hash)?;
+        if old.develop.is_some() && next.develop.is_none() {
+            return Err(LibError::Other("Existing sidecar has adjustments missing from the catalog. Recover them before writing.".into()));
+        }
     }
     Ok(())
 }
@@ -233,7 +236,7 @@ fn write_to_path(path: &Path, sc: &Sidecar) -> Result<(), LibError> {
         sidecar: sc.clone(),
     };
     write_staged(&staged)?;
-    let result = check_destination(path, &sc.content_hash)
+    let result = check_destination(path, sc)
         .and_then(|()| std::fs::rename(&staged.path, path).map_err(Into::into));
     if result.is_err() {
         let _ = std::fs::remove_file(&staged.path);
@@ -247,6 +250,8 @@ pub fn write_sidecar(conn: &Connection, image_id: i64) -> Result<(), LibError> {
     let Some(w) = sidecar_snapshot(conn, image_id)? else {
         return Ok(());
     };
+    let source = w.path.with_extension("");
+    crate::trash::verified_identity(&source, &w.sidecar.content_hash)?;
     write_snapshot(&w)
 }
 
@@ -335,7 +340,13 @@ pub fn hydrate_snapshot(
             "Sidecar path changed before hydration".into(),
         ));
     }
-    let blank = row.edited_at.is_none()
+    let pending: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sidecar_outbox WHERE image_id=?1)",
+        [image_id],
+        |r| r.get(0),
+    )?;
+    let blank = !pending
+        && row.edited_at.is_none()
         && row.stars == 0
         && row.flag == "none"
         && row.color_label.is_none()
@@ -353,14 +364,13 @@ fn present_image_paths(conn: &Connection) -> Result<Vec<(i64, String)>, LibError
     Ok(rows.collect::<core_db::rusqlite::Result<Vec<_>>>()?)
 }
 
-/// Force-apply every present image's sidecar into the catalog (the explicit "rebuild from sidecars"
-/// action). Returns the number of images hydrated.
+/// Restore only blank rows whose actual media still match the sidecar.
 pub fn rebuild_from_sidecars(conn: &Connection) -> Result<usize, LibError> {
     let mut n = 0;
     for (id, path) in present_image_paths(conn)? {
         if let Some(sc) = read_checked(&sidecar_path(&path))? {
-            apply(conn, id, &sc)?;
-            n += 1;
+            crate::trash::verified_identity(Path::new(&path), &sc.content_hash)?;
+            n += usize::from(hydrate_snapshot(conn, id, &path, &sc)?);
         }
     }
     Ok(n)
@@ -370,9 +380,8 @@ pub fn rebuild_from_sidecars(conn: &Connection) -> Result<usize, LibError> {
 pub fn write_all_sidecars(conn: &Connection) -> Result<usize, LibError> {
     let mut n = 0;
     for (id, _) in present_image_paths(conn)? {
-        if write_sidecar(conn, id).is_ok() {
-            n += 1;
-        }
+        write_sidecar(conn, id)?;
+        n += 1;
     }
     Ok(n)
 }
@@ -397,11 +406,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dr_sidecar_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let raw = dir.join("IMG_1.CR3");
+        std::fs::write(&raw, b"original").unwrap();
+        let hash = core_raw::content_hash(b"original");
         let raw_str = raw.display().to_string();
 
         let db = Db::open_in_memory().unwrap();
         let conn = &db.conn;
-        let id = insert_blank_image(conn, &[7u8; 32], &raw_str);
+        let id = insert_blank_image(conn, &hash, &raw_str);
 
         // Set some state, then write the sidecar.
         crate::cull::set_rating(conn, id, 4).unwrap();
@@ -414,7 +425,7 @@ mod tests {
         // Simulate "delete catalog, rescan": fresh in-memory DB, re-insert a blank row, hydrate.
         let db2 = Db::open_in_memory().unwrap();
         let conn2 = &db2.conn;
-        let id2 = insert_blank_image(conn2, &[7u8; 32], &raw_str);
+        let id2 = insert_blank_image(conn2, &hash, &raw_str);
         let applied = hydrate_if_blank(conn2, id2, &raw_str).unwrap();
         assert!(applied, "blank row with a sidecar should hydrate");
 

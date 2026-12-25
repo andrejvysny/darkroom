@@ -85,14 +85,15 @@ pub fn write_one(
         return Ok(SidecarOutcome::Failed(error.to_string()));
     }
     before_publish();
-    if let Err(error) = core_library::sidecar::check_destination(&snapshot.path, &key.hash) {
-        let _ = std::fs::remove_file(&staged.path);
-        return Ok(SidecarOutcome::Failed(error.to_string()));
-    }
     // A watcher notification can arrive after this worker. Check the actual
     // photo before replacing its edit copy, independently of catalog status.
     let path = std::path::Path::new(&key.path);
     let source = core_library::trash::verified_identity(path, &key.hash);
+    if let Err(error) = core_library::sidecar::check_destination(&snapshot.path, &snapshot.sidecar)
+    {
+        let _ = std::fs::remove_file(&staged.path);
+        return Ok(SidecarOutcome::Failed(error.to_string()));
+    }
     let fenced = gate.with_current(&token, || -> Result<SidecarOutcome, String> {
         match decide(read_state(db, image_id)?, &key, &snapshot) {
             Decision::Gone => Ok(SidecarOutcome::Gone),

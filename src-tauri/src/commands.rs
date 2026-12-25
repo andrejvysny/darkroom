@@ -4126,15 +4126,14 @@ pub async fn sidecars_write_all(app: AppHandle) -> Result<usize, String> {
         "sidecars_write_all",
         move || {
             let st = app.state::<AppState>();
-            let db = st.db.lock().map_err(|e| e.to_string())?;
-            core_library::write_all_sidecars(&db.conn).map_err(|e| e.to_string())
+            core_runtime::sidecar::bulk::write(&st.publications, &st.db)
         },
     )
     .await
     .map_err(|e| e.to_string())?
 }
 
-/// Force-apply every present image's sidecar back into the catalog (recover edits/ratings/keywords
+/// Restore sidecars only for blank rows (recover edits/ratings/keywords
 /// after a catalog loss or when moving between machines). Returns the count hydrated.
 #[tauri::command]
 pub async fn sidecars_rebuild(app: AppHandle) -> Result<usize, String> {
@@ -4145,8 +4144,9 @@ pub async fn sidecars_rebuild(app: AppHandle) -> Result<usize, String> {
         "sidecars_rebuild",
         move || {
             let st = app.state::<AppState>();
-            let db = st.db.lock().map_err(|e| e.to_string())?;
-            core_library::rebuild_from_sidecars(&db.conn).map_err(|e| e.to_string())
+            let count = core_runtime::sidecar::bulk::rebuild(&st.publications, &st.db)?;
+            let _ = app.emit("library:changed", ());
+            Ok::<_, String>(count)
         },
     )
     .await
