@@ -881,6 +881,7 @@ export type RejectSummary = {
 };
 
 export type RejectDeleteResult = {
+  errors?: string[];
   /** Files trashed and rows removed (images + companions). */
   trashed: number;
   /** Files that could not be trashed; their catalog rows were kept. */

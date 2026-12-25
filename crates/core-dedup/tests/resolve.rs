@@ -53,7 +53,7 @@ fn row_count(db: &Db, id: i64) -> i64 {
 fn absent_keeper_file_trashes_nothing() {
     let db = Db::open_in_memory().unwrap();
     let dir = scratch_dir("absent-keeper");
-    let hash = [8u8; 32];
+    let hash = core_raw::content_hash(b"copy");
     let keeper = dir.join("keep.cr3"); // deliberately never created
     let v1 = write_file(&dir, "v1.cr3");
     let v2 = write_file(&dir, "v2.cr3");
@@ -83,7 +83,7 @@ fn absent_keeper_file_trashes_nothing() {
 fn keeper_deleted_mid_resolve_stops_trashing() {
     let db = Db::open_in_memory().unwrap();
     let dir = scratch_dir("keeper-lost");
-    let hash = [1u8; 32];
+    let hash = core_raw::content_hash(b"copy");
     let keeper = write_file(&dir, "keep.cr3");
     let v1 = write_file(&dir, "v1.cr3");
     let v2 = write_file(&dir, "v2.cr3");
@@ -142,7 +142,7 @@ fn keeper_deleted_mid_resolve_stops_trashing() {
 fn finalize_keeps_victim_rows_when_keeper_row_vanished() {
     let db = Db::open_in_memory().unwrap();
     let dir = scratch_dir("keeper-row-gone");
-    let hash = [9u8; 32];
+    let hash = core_raw::content_hash(b"copy");
     let keeper = write_file(&dir, "keep.cr3");
     let v1 = write_file(&dir, "v1.cr3");
     let v2 = write_file(&dir, "v2.cr3");
@@ -176,7 +176,7 @@ fn finalize_keeps_victim_rows_when_keeper_row_vanished() {
 fn finalize_skips_repointed_victim() {
     let db = Db::open_in_memory().unwrap();
     let dir = scratch_dir("repointed");
-    let hash = [2u8; 32];
+    let hash = core_raw::content_hash(b"copy");
     let keeper = write_file(&dir, "keep.cr3");
     let victim = write_file(&dir, "v.cr3");
     let keep_id = insert(&db, &hash, keeper.to_str().unwrap(), 1000);
@@ -213,7 +213,7 @@ fn finalize_skips_repointed_victim() {
 fn failed_trash_keeps_victim_row() {
     let db = Db::open_in_memory().unwrap();
     let dir = scratch_dir("failed");
-    let hash = [3u8; 32];
+    let hash = core_raw::content_hash(b"copy");
     let keeper = write_file(&dir, "keep.cr3");
     let victim = write_file(&dir, "v.cr3");
     let keep_id = insert(&db, &hash, keeper.to_str().unwrap(), 1000);
@@ -235,14 +235,14 @@ fn failed_trash_keeps_victim_row() {
 fn sidecar_of_victim_is_trashed() {
     let db = Db::open_in_memory().unwrap();
     let dir = scratch_dir("sidecar");
-    let hash = [4u8; 32];
+    let hash = core_raw::content_hash(b"copy");
     let keeper = write_file(&dir, "keep.cr3");
     let victim = write_file(&dir, "v.cr3");
-    let sidecar = write_file(&dir, "v.cr3.json");
-    std::fs::write(&sidecar, "{}").unwrap();
+    let sidecar = dir.join("v.cr3.json");
     let keep_id = insert(&db, &hash, keeper.to_str().unwrap(), 1000);
     let victim_id = insert(&db, &hash, victim.to_str().unwrap(), 1000);
 
+    core_library::write_sidecar(&db.conn, victim_id).unwrap();
     let removed = RefCell::new(Vec::new());
     let remove = |p: &Path| -> bool {
         let ok = std::fs::remove_file(p).is_ok();
@@ -268,7 +268,7 @@ fn sidecar_of_victim_is_trashed() {
 fn invalid_keeper_trashes_nothing() {
     let db = Db::open_in_memory().unwrap();
     let dir = scratch_dir("invalid-keeper");
-    let hash = [5u8; 32];
+    let hash = core_raw::content_hash(b"copy");
     let a1 = write_file(&dir, "a1.cr3");
     let a2 = write_file(&dir, "a2.cr3");
     let id1 = insert(&db, &hash, a1.to_str().unwrap(), 1000);
@@ -343,4 +343,25 @@ fn plan_auto_resolve_uses_pick_keeper() {
             "keeper is never a victim"
         );
     }
+}
+
+#[test]
+fn same_size_replacement_of_either_file_stops_resolution() {
+    let dir = scratch_dir("swap");
+    let db = Db::open_in_memory().unwrap();
+    let hash = core_raw::content_hash(b"copy");
+    let keeper = write_file(&dir, "keep.cr3");
+    let victim = write_file(&dir, "second.cr3");
+    let keep_id = insert(&db, &hash, keeper.to_str().unwrap(), 4);
+    let victim_id = insert(&db, &hash, victim.to_str().unwrap(), 4);
+    let plan = core_dedup::plan_resolve(&db.conn, keep_id, &[victim_id]).unwrap();
+    std::fs::write(&keeper, b"swap").unwrap();
+    assert!(core_dedup::trash_victims(&plan, &|_| panic!("keeper changed")).keeper_lost);
+    std::fs::write(&keeper, b"copy").unwrap();
+    std::fs::write(&victim, b"swap").unwrap();
+    assert_eq!(
+        core_dedup::trash_victims(&plan, &|_| panic!("victim changed")).failed,
+        1
+    );
+    assert_eq!(row_count(&db, victim_id), 1);
 }

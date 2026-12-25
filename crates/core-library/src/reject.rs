@@ -55,6 +55,7 @@ pub fn finalize_delete_rejected(
         companions: companions_gone,
         changed: out.changed,
         hashes: out.hashes,
+        errors: out.errors,
     })
 }
 
@@ -106,8 +107,10 @@ pub fn delete_rejected_with(
     remove: &dyn Fn(&std::path::Path) -> bool,
 ) -> Result<RejectDeleteResult, LibError> {
     let plan = plan_delete_rejected(conn, p)?;
-    let (gone, failed) = crate::trash::trash_files(&plan.targets, remove);
-    finalize_delete_rejected(conn, &plan, &gone, failed)
+    let (gone, errors) = crate::trash::trash_checked(&plan.targets, &|t| t.current(conn), remove);
+    let mut result = finalize_delete_rejected(conn, &plan, &gone, errors.len())?;
+    result.errors = errors;
+    Ok(result)
 }
 
 fn row_exists(conn: &Connection, id: i64) -> Result<bool, LibError> {

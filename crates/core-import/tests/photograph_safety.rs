@@ -407,3 +407,95 @@ fn retry_recovers_suffixed_photo_and_rejects_ambiguous_destinations() {
         dest.join("a_1.png")
     );
 }
+
+use core_library::trash;
+use std::cell::Cell;
+#[test]
+fn replacement_is_never_offered_to_trash() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, id, path) = catalog(dir.path());
+    let targets = trash::plan_trash(&db.conn, &[id]).unwrap();
+    fs::write(&path, b"replaced").unwrap(); // same length, different bytes
+    let calls = Cell::new(0);
+    let (_gone, _) = trash::trash_files(&targets, &|_| {
+        calls.set(calls.get() + 1);
+        false
+    });
+    assert_eq!(
+        calls.get(),
+        0,
+        "the remover was called for a different file"
+    );
+}
+
+#[test]
+fn absent_original_does_not_destroy_last_edit_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, id, path) = catalog(dir.path());
+    edits::set_edit(&db.conn, id, 6, r#"{"exposure":1.5}"#, 123).unwrap();
+    fs::rename(&path, dir.path().join("moved.CR3")).unwrap();
+    let result = trash::trash_images_with(&db.conn, &[id], &|_| false).unwrap();
+    assert!(
+        edits::get_edit(&db.conn, id).unwrap().is_some(),
+        "lost edit even though nothing was sent to Trash, reported {} trashed",
+        result.trashed
+    );
+}
+
+#[test]
+fn trash_requires_confirmed_removal_and_matching_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, id, path) = catalog(dir.path());
+    edits::set_edit(&db.conn, id, 6, r#"{"exposure":1.5}"#, 123).unwrap();
+    let json = sidecar::sidecar_path(&path);
+    fs::write(&json, b"{}").unwrap();
+    let result =
+        trash::trash_images_with(&db.conn, &[id], &|_| panic!("ambiguous metadata")).unwrap();
+    assert_eq!(result.failed, 1);
+    assert_eq!(fs::read(&json).unwrap(), b"{}");
+    fs::rename(&json, dir.path().join("unrelated")).unwrap();
+    sidecar::write_sidecar(&db.conn, id).unwrap();
+    let result = trash::trash_images_with(&db.conn, &[id], &|_| true).unwrap();
+    assert_eq!(result.failed, 1);
+    assert!(json.exists());
+    let result = trash::trash_images_with(&db.conn, &[id], &|p| {
+        assert_eq!(p, Path::new(&path));
+        fs::rename(p, dir.path().join("simulated-trash")).unwrap();
+        fs::write(&json, b"changed").unwrap();
+        true
+    })
+    .unwrap();
+    assert_eq!(result.failed, 1);
+    assert!(result.errors[0].contains("Restore"));
+    assert_eq!(fs::read(json).unwrap(), b"changed");
+    assert!(edits::get_edit(&db.conn, id).unwrap().is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn swapped_symlink_and_duplicate_hard_link_are_never_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, id, path) = catalog(dir.path());
+    let original = dir.path().join("new.cr3");
+    let targets = trash::plan_trash(&db.conn, &[id]).unwrap();
+    fs::rename(&path, &original).unwrap();
+    std::os::unix::fs::symlink(&original, &path).unwrap();
+    assert_eq!(trash::trash_files(&targets, &|_| panic!("link")).1, 1);
+    fs::rename(&path, dir.path().join("link")).unwrap();
+    fs::hard_link(&original, &path).unwrap();
+    assert_eq!(trash::trash_files(&targets, &|_| panic!("hardlink")).1, 1);
+}
+
+#[test]
+fn changed_catalog_entry_blocks_trash_even_when_file_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, id, _) = catalog(dir.path());
+    let targets = trash::plan_trash(&db.conn, &[id]).unwrap();
+    db.conn
+        .execute("UPDATE images SET path='elsewhere'", [])
+        .unwrap();
+    let (gone, errors) =
+        trash::trash_checked(&targets, &|t| t.current(&db.conn), &|_| panic!("stale"));
+    assert!(gone.is_empty());
+    assert_eq!(errors.len(), 1);
+}

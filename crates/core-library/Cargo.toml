@@ -16,6 +16,7 @@ thiserror = "2"
 rayon = "1"
 walkdir = "2"
 trash = "5"
+same-file = "1"
 
 [dev-dependencies]
 # Only for the `detect_catalog` example: the headless mirror of the app's panorama-detection job,

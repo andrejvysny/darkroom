@@ -28,6 +28,7 @@ use core_db::rusqlite::Connection;
 use core_db::Db;
 use core_model::identity::{CatalogEpoch, ImageId};
 use core_runtime::publication::{PublicationGate, SourceKey};
+#[cfg(test)]
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -143,6 +144,7 @@ pub(crate) fn plan_reject(
 
 /// Work phase, no locks held: trash each planned file (+ sidecar) with `remove`; returns the
 /// targets whose file is verifiably gone and the failure count.
+#[cfg(test)]
 pub(crate) fn trash_reject(
     plan: &core_library::RejectPlan,
     remove: &dyn Fn(&Path) -> bool,
@@ -219,7 +221,15 @@ pub(crate) fn run_delete_rejected(
     // held so reused row ids cannot retain another source's caches.
     st.publications.with_mutation(|| st.clear_source_caches());
     let ctx = core_library::trash::make_trash_ctx();
-    let (gone, failed) = trash_reject(&run.plan, &|p| ctx.delete(p).is_ok());
+    let (gone, errors) = core_library::trash::trash_checked(
+        &run.plan.targets,
+        &|target| {
+            st.publications.epoch() == run.epoch
+                && st.db.lock().is_ok_and(|db| target.current(&db.conn))
+        },
+        &|p| ctx.delete(p).is_ok(),
+    );
+    let failed = errors.len();
     let published = publish_reject(
         &st.publications,
         &st.db,
@@ -243,7 +253,8 @@ pub(crate) fn run_delete_rejected(
                 ..Default::default()
             })
         }
-        Publish::Published(res, orphans) => {
+        Publish::Published(mut res, orphans) => {
+            res.errors = errors;
             st.publications.with_mutation(|| st.clear_source_caches());
             remove_orphan_thumbs(&st.thumbs, &orphans);
             tracing::info!(

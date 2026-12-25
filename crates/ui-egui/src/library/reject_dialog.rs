@@ -144,6 +144,15 @@ fn result_line(ctx: &egui::Context, snapshot: &ApplicationSnapshot, lib: &mut Li
         .anchor(Align2::LEFT_BOTTOM, egui::vec2(12.0, -48.0))
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
+                if !result.errors.is_empty() {
+                    egui::ScrollArea::vertical()
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            for error in &result.errors {
+                                ui.label(error);
+                            }
+                        });
+                }
                 ui.horizontal(|ui| {
                     ui.label(text);
                     if ui.small_button("×").on_hover_text("Dismiss").clicked() {

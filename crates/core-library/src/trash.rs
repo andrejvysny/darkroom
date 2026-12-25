@@ -1,9 +1,7 @@
 //! Sending catalogued files to the OS Trash and dropping their rows.
 //!
-//! The canonical trash primitive for the catalog: never a hard delete, and a row is removed only
-//! once its file is verifiably gone, so the catalog can never point at a still-present file it
-//! believes it deleted. (`core-dedup` keeps its own copy of this for the duplicate-resolve path; it
-//! does not depend on this crate.)
+//! Shared by individual Trash, Delete Rejected, Move and duplicate resolution.
+//! Absence on its own is never evidence of a successful OS action.
 
 use crate::error::LibError;
 use core_db::rusqlite::{params, Connection, OptionalExtension};
@@ -36,6 +34,7 @@ pub struct TrashOutcome {
     /// Trashed file whose row was repointed or replaced before finalize; the row was left untouched.
     pub changed: usize,
     pub hashes: Vec<String>,
+    pub errors: Vec<String>,
 }
 
 /// One file the catalog intends to trash, as it was when planned.
@@ -68,29 +67,135 @@ pub fn plan_trash(conn: &Connection, ids: &[i64]) -> Result<Vec<TrashTarget>, Li
     Ok(out)
 }
 
-/// No catalog access. Trash each target's file (and its `.json` sidecar, best-effort) with
-/// `remove`; returns the targets whose file is now gone (already-missing counts as gone) and the
-/// number that failed.
+impl TrashTarget {
+    /// Check under a short catalog lock, after hashing and immediately before removal.
+    pub fn current(&self, conn: &Connection) -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM images WHERE id=?1 AND path=?2
+            AND lower(hex(content_hash))=?3 AND status='present')",
+            params![self.id, self.path, self.hash_hex],
+            |r| r.get(0),
+        )
+        .unwrap_or(false)
+    }
+}
+
+/// Keep a handle open across hashing. A path rebound to a different file cannot
+/// reuse the original inode while the handle remains open.
+#[derive(Debug)]
+pub struct FileIdentity {
+    handle: same_file::Handle,
+    len: u64,
+    modified: std::time::SystemTime,
+}
+
+impl FileIdentity {
+    pub fn capture(path: &Path) -> std::io::Result<Self> {
+        let m = path.symlink_metadata()?;
+        if !m.is_file() {
+            return Err(std::io::Error::other("Not a regular file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if m.nlink() != 1 {
+                return Err(std::io::Error::other("Ambiguous hard link"));
+            }
+        }
+        Ok(Self {
+            handle: same_file::Handle::from_path(path)?,
+            len: m.len(),
+            modified: m.modified()?,
+        })
+    }
+
+    pub fn matches(&self, path: &Path) -> bool {
+        Self::capture(path).is_ok_and(|other| {
+            self.handle == other.handle && self.len == other.len && self.modified == other.modified
+        })
+    }
+    pub fn verify(&self, path: &Path, hash: &str) -> std::io::Result<()> {
+        core_raw::verify_file(path, hash)?;
+        if !self.matches(path) {
+            return Err(std::io::Error::other("File changed during verification"));
+        }
+        Ok(())
+    }
+}
+
+pub fn verified_identity(path: &Path, hash: &str) -> std::io::Result<FileIdentity> {
+    let id = FileIdentity::capture(path)?;
+    id.verify(path, hash)?;
+    Ok(id)
+}
+
+pub fn confirmed_absent(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        && path.parent().is_some_and(Path::is_dir)
+}
+
+/// The row remains recoverable even after a partial removal. An ambiguous
+/// sidecar blocks the entire operation. Never use existence alone as proof.
+pub fn trash_one(
+    t: &TrashTarget,
+    current: &dyn Fn() -> bool,
+    remove: &dyn Fn(&Path) -> bool,
+) -> Result<(), String> {
+    let p = Path::new(&t.path);
+    let sc = crate::sidecar::sidecar_path(&t.path);
+    let file = verified_identity(p, &t.hash_hex).map_err(|e| e.to_string())?;
+    let side = crate::sidecar::verified_copy(&sc, &t.hash_hex)
+        .map_err(|e| format!("Sidecar retained. {e}"))?;
+    let paired = side
+        .map(|(_, data)| {
+            let hash = core_raw::hex(&core_raw::content_hash(&data));
+            verified_identity(&sc, &hash).map(|id| (id, hash))
+        })
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    if !current() || !file.matches(p) {
+        return Err("Source or catalog changed".into());
+    }
+    if !remove(p) || !confirmed_absent(p) {
+        return Err("Trash did not confirm removal".into());
+    }
+    if let Some((id, hash)) = paired {
+        if id.verify(&sc, &hash).is_err()
+            || !current()
+            || !id.matches(&sc)
+            || !remove(&sc)
+            || !confirmed_absent(&sc)
+        {
+            return Err("Photo moved to Trash. Restore it before retrying the sidecar.".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn trash_checked(
+    targets: &[TrashTarget],
+    current: &dyn Fn(&TrashTarget) -> bool,
+    remove: &dyn Fn(&Path) -> bool,
+) -> (Vec<TrashTarget>, Vec<String>) {
+    let mut gone = Vec::new();
+    let mut errors = Vec::new();
+    for t in targets {
+        match trash_one(t, &|| current(t), remove) {
+            Ok(()) => gone.push(t.clone()),
+            Err(e) => errors.push(format!("{} — {e}", t.path)),
+        }
+    }
+    (gone, errors)
+}
+
+/// Low-level split operation for callers holding a stable plan.
 pub fn trash_files(
     targets: &[TrashTarget],
     remove: &dyn Fn(&Path) -> bool,
 ) -> (Vec<TrashTarget>, usize) {
-    let mut gone = Vec::new();
-    let mut failed = 0usize;
-    for t in targets {
-        let p = Path::new(&t.path);
-        if p.exists() && !remove(p) {
-            failed += 1;
-            continue; // leave the row intact — the file is still there
-        }
-        // Best-effort: the sidecar carries only derived state, so a failure here is not fatal.
-        let sidecar = crate::sidecar::sidecar_path(&t.path);
-        if sidecar.exists() {
-            remove(&sidecar);
-        }
-        gone.push(t.clone());
-    }
-    (gone, failed)
+    let (gone, errors) = trash_checked(targets, &|_| true, remove);
+    (gone, errors.len())
 }
 
 /// Brief lock: in one transaction delete each gone target's row ONLY if the row still has the same
@@ -109,7 +214,7 @@ pub fn finalize_trash(
     let tx = conn.unchecked_transaction()?;
     {
         let mut del = tx.prepare(
-            "DELETE FROM images WHERE id = ?1 AND path = ?2 AND lower(hex(content_hash)) = ?3",
+            "DELETE FROM images WHERE id = ?1 AND path = ?2 AND lower(hex(content_hash)) = ?3 AND status='present'" ,
         )?;
         let mut still = tx.prepare("SELECT 1 FROM images WHERE id = ?1")?;
         for t in gone {
@@ -148,8 +253,10 @@ pub fn trash_images_with(
     remove: &dyn Fn(&Path) -> bool,
 ) -> Result<TrashOutcome, LibError> {
     let targets = plan_trash(conn, ids)?;
-    let (gone, failed) = trash_files(&targets, remove);
-    finalize_trash(conn, &gone, failed)
+    let (gone, errors) = trash_checked(&targets, &|t| t.current(conn), remove);
+    let mut result = finalize_trash(conn, &gone, errors.len())?;
+    result.errors = errors;
+    Ok(result)
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

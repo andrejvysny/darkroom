@@ -50,7 +50,11 @@ impl Fixture {
                 "INSERT INTO images(content_hash, file_size, path, original_filename, status,
                                     capture_date, imported_at)
                  VALUES (?1, 16, ?2, ?3, 'present', 1000, 0)",
-                params![vec![tag; 32], path.display().to_string(), name],
+                params![
+                    &core_raw::content_hash(&[tag; 16])[..],
+                    path.display().to_string(),
+                    name
+                ],
             )
             .unwrap();
         db.conn.last_insert_rowid()
@@ -324,7 +328,10 @@ fn delete_rejected_on_replaced_catalog_leaves_new_catalog_untouched() {
                 "INSERT INTO images(content_hash, file_size, path, original_filename, status,
                                     capture_date, imported_at)
                  VALUES (?1, 16, ?2, 'bad.cr3', 'present', 1000, 0)",
-                params![vec![1u8; 32], path.display().to_string()],
+                params![
+                    &core_raw::content_hash(&[1; 16])[..],
+                    path.display().to_string()
+                ],
             )
             .unwrap();
         core_library::set_flag(&db.conn, db.conn.last_insert_rowid(), "reject").unwrap();
@@ -432,7 +439,7 @@ fn remove_from_library_drops_rows_but_keeps_files() {
 fn save_receipt_edited_at_is_the_stored_version_and_strictly_increases() {
     let f = Fixture::new();
     let id = f.image(7, "a.cr3");
-    let hash = "07".repeat(32);
+    let hash = core_raw::hex(&core_raw::content_hash(&[7; 16]));
     let stored = |f: &Fixture| {
         let db = f.db.lock().unwrap();
         core_library::edits::get_edit_with_version(&db.conn, id)

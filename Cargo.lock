@@ -1166,6 +1166,8 @@ name = "core-dedup"
 version = "0.1.2"
 dependencies = [
  "core-db",
+ "core-library",
+ "core-raw",
  "image",
  "rustdct",
  "serde",
@@ -1286,6 +1288,7 @@ dependencies = [
  "core-suggest",
  "image",
  "rayon",
+ "same-file",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
