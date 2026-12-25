@@ -1,6 +1,7 @@
 mod backup;
 mod commands;
 mod events;
+mod export_io;
 mod features;
 mod logging;
 mod model_mgmt;
