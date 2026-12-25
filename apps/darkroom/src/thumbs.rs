@@ -409,7 +409,8 @@ impl ThumbStore {
 
 impl ThumbSource for ThumbStore {
     fn presence(&mut self, image: &core_model::catalog::ImageRow) -> Presence {
-        self.presence.ask(image.id, &image.path)
+        self.presence
+            .ask(image.id, &image.path, &image.content_hash)
     }
 
     fn file_preview(&mut self, path: &str) -> ThumbState {

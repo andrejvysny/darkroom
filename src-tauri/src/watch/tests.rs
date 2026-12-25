@@ -256,6 +256,7 @@ fn unreadable_identity_on_present_transition_rolls_back_the_pass() {
         "/lib/shot.cr3".to_string(),
         "missing".to_string(),
         "present".to_string(),
+        "77".repeat(32),
     )];
 
     // The real identity read would succeed here; simulate the failing one (`image_by_id` erroring
@@ -327,12 +328,14 @@ fn applied_status_changes_carry_committed_identities() {
             "/lib/back.cr3".to_string(),
             "missing".to_string(),
             "present".to_string(),
+            "aa".repeat(32),
         ),
         (
             2,
             "/lib/leaving.cr3".to_string(),
             "present".to_string(),
             "missing".to_string(),
+            "bb".repeat(32),
         ),
         // A stale candidate: the row does not exist (deleted since the snapshot), so the guarded
         // UPDATE matches 0 and contributes no applied change.
@@ -341,6 +344,7 @@ fn applied_status_changes_carry_committed_identities() {
             "/lib/gone.cr3".to_string(),
             "missing".to_string(),
             "present".to_string(),
+            "cc".repeat(32),
         ),
     ];
 

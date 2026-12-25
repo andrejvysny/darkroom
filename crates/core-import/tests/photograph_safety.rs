@@ -117,3 +117,30 @@ fn invalid_nested_metadata_or_a_late_keyword_failure_never_partially_apply() {
         5
     );
 }
+#[test]
+fn new_file_at_old_path_is_not_the_missing_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, id, path) = catalog(dir.path());
+    edits::set_edit(&db.conn, id, 6, r#"{"exposure":1.5}"#, 123).unwrap();
+    let original = core_library::image_by_id(&db.conn, id)
+        .unwrap()
+        .unwrap()
+        .content_hash;
+    fs::write(&path, b"replaced").unwrap();
+    assert_eq!(core_library::reconcile(&db.conn).unwrap().now_missing, 1);
+    let next = dir.path().join("replacement");
+    fs::write(&next, b"new file").unwrap();
+    fs::rename(&next, &path).unwrap();
+    assert_eq!(core_library::reconcile(&db.conn).unwrap().restored, 0);
+    fs::write(&path, b"original").unwrap();
+    assert_eq!(core_library::reconcile(&db.conn).unwrap().restored, 1);
+    assert_eq!(core_library::reconcile(&db.conn).unwrap().restored, 0);
+    assert_eq!(
+        core_library::image_by_id(&db.conn, id)
+            .unwrap()
+            .unwrap()
+            .content_hash,
+        original
+    );
+    assert!(edits::get_edit(&db.conn, id).unwrap().is_some());
+}
