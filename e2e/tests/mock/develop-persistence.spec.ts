@@ -125,16 +125,19 @@ test("leaving Develop persists the pending edit immediately", async ({
 test("the quit barrier's flush request saves and is acknowledged", async ({
   page,
 }) => {
+  await page.clock.install();
   await page.goto("/");
   await page.waitForSelector("[data-testid=thumb-cell]");
   await page.click("[data-testid=thumb-cell]");
   await page.click("[data-testid=nav-develop]");
   const exposure = page.locator("[data-testid=slider-exposure]");
   await exposure.waitFor();
+  await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 60_000);
   await page.evaluate("window.__darkroomIpcLog.length = 0");
 
   // Edit, then immediately do what ⌘Q does: the backend holds the exit and asks for a flush.
   await exposure.click({ position: { x: 100, y: 7 } });
+  expect(await savedIds(page)).toEqual([]);
   await page.evaluate(
     `window.__darkroomEmit("app:flush-edits", { barrierId: 42 })`,
   );
@@ -160,4 +163,31 @@ test("the quit barrier's flush request saves and is acknowledged", async ({
   expect(payload?.saved?.length).toBeGreaterThan(0);
   expect(payload?.saved?.[0].revision).toBeGreaterThan(0);
   expect((await savedIds(page)).length).toBeGreaterThan(0);
+});
+
+test("failed quits keep the edit and Retry saves it once after recovery", async ({ page }) => {
+  await page.clock.install();
+  await page.goto("/");
+  await page.getByTestId("thumb-cell").first().click();
+  await page.getByTestId("nav-develop").click();
+  const exposure = page.getByTestId("slider-exposure");
+  await exposure.waitFor();
+  await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 60_000);
+  await page.evaluate("window.__darkroomRefuseEdits = true; window.__darkroomIpcLog.length = 0");
+  await exposure.click({ position: { x: 120, y: 7 } });
+  for (const barrierId of [41, 42]) {
+    await page.evaluate(`window.__darkroomEmit("app:flush-edits", { barrierId: ${barrierId} })`);
+    await expect.poll(() => page.evaluate(
+      `window.__darkroomIpcLog.filter(c => c.cmd === "develop_flush_ack").pop()?.payload`,
+    )).toMatchObject({ barrierId, ok: false, saved: [] });
+  }
+  const banner = page.getByTestId("develop-save-error");
+  await expect(banner).toContainText("Catalog save failed");
+  const [id] = await savedIds(page);
+  await expect(banner).toContainText(`#${id}`);
+  await page.evaluate("window.__darkroomRefuseEdits = false");
+  await banner.getByRole("button", { name: "Retry save" }).click();
+  await expect(banner).toBeHidden();
+  await page.clock.runFor(4000);
+  expect(await savedIds(page)).toEqual([id, id, id]);
 });

@@ -176,17 +176,13 @@ fn a_real_ordered_save_requested_by_the_barrier_completes_it() {
 }
 
 #[test]
-fn a_failed_save_fails_the_barrier_and_retry_follows_the_grace_rules() {
+fn a_failed_save_blocks_repeated_quit_until_a_real_save_succeeds() {
     let f = Fixture::new();
     let (result, _) = f.run_with_real_save(BarrierReason::Quit, 9_999, 0);
     assert!(matches!(result, BarrierResult::Failed(_)), "{result:?}");
     assert!(!result.is_safe());
-    // Retry inside the grace: the user chose to discard.
-    assert!(matches!(
-        f.barrier.begin(BarrierReason::Quit),
-        Begin::Proceed
-    ));
-    // Grace is spent; the next attempt gets the full barrier and, with a working save, flushes.
+    let (again, _) = f.run_with_real_save(BarrierReason::Quit, 9_999, 0);
+    assert!(!again.is_safe());
     let (result, _) = f.run_with_real_save(BarrierReason::Quit, f.image_id, 0);
     assert_eq!(result, BarrierResult::Flushed);
     assert!(matches!(
@@ -210,7 +206,7 @@ fn a_late_ack_after_timeout_is_ignored_by_the_next_barrier() {
     assert_eq!(result, BarrierResult::NoAcknowledgement);
     assert!(!result.is_safe());
 
-    // A different reason, so the grace does not short-circuit it.
+    // A different reason also needs a fresh acknowledgement.
     let ticket = f.start(BarrierReason::UpdaterRestart);
     assert_ne!(ticket.id, old);
     let barrier = f.barrier.clone();

@@ -17,7 +17,7 @@ import { log } from "./logger";
 //   - latest-wins: intermediate slider values collapse into the newest params;
 //   - serialized per image: generation 43 waits for 42 to land, so an older async call can never
 //     complete after a newer one;
-//   - failures stay dirty and retry, and surface once the retries are exhausted.
+//   - failures stay visible until the affected edits are saved or explicitly discarded.
 
 /** Trailing debounce after the user stops moving a control. */
 export const IDLE_MS = 250;
@@ -61,6 +61,15 @@ interface Entry {
 
 export class DevelopPersistence {
   private entries = new Map<number, Entry>();
+  private failed = new Set<number>();
+
+  private updateFailures(): void {
+    this.onError([...this.failed]);
+  }
+
+  async retryFailed(): Promise<void> {
+    await Promise.all([...this.failed].map((id) => this.flush(id)));
+  }
   /** Pending idle thumbnail refreshes, keyed by image id (see `THUMB_IDLE_MS`). */
   private thumbTimers = new Map<number, ReturnType<typeof setTimeout>>();
   /** Latest revision the backend acknowledged per image (the return of `develop_set_edit`). */
@@ -68,8 +77,7 @@ export class DevelopPersistence {
 
   constructor(
     private readonly save: SaveFn,
-    /** Called with a message when saves are failing, and with `null` once one succeeds. */
-    private readonly onError: (message: string | null) => void,
+    private readonly onError: (images: number[]) => void,
     /** Optional post-save side effect (thumbnail refresh); failures are ignored. */
     private readonly afterSave?: (imageId: number) => void,
   ) {}
@@ -168,6 +176,7 @@ export class DevelopPersistence {
     if (e) this.clearTimer(e);
     this.entries.delete(imageId);
     this.revisions.delete(imageId);
+    if (this.failed.delete(imageId)) this.updateFailures();
     this.cancelThumb(imageId);
   }
 
@@ -225,29 +234,29 @@ export class DevelopPersistence {
     const touches = e.touchCount;
     const p = this.save(imageId, params, touches)
       .then((revision) => {
+        if (this.entries.get(imageId) !== e) return;
         this.revisions.set(imageId, revision);
         e.savedGen = gen;
         // Touches that arrived while this save was in flight belong to the next one.
         e.touchCount = Math.max(0, e.touchCount - touches);
         e.failures = 0;
-        this.onError(null);
+        if (gen === e.dirtyGen && this.failed.delete(imageId)) this.updateFailures();
       })
       .catch((err: unknown) => {
         // Stay dirty: the edit is still only in memory, so the next attempt must resend it.
+        if (this.entries.get(imageId) !== e) return;
         e.failures += 1;
         log.warn("develop", "set edit failed", {
           imageId,
           attempt: e.failures,
           ...log.errorSummary(err),
         });
-        if (e.failures > RETRY_BACKOFF_MS.length) {
-          this.onError(
-            "Changes haven't been saved. Darkroom will keep trying.",
-          );
-        }
+        this.failed.add(imageId);
+        this.updateFailures();
       })
       .finally(() => {
         e.inflight = null;
+        if (this.entries.get(imageId) !== e) return;
         if (e.dirtyGen !== e.savedGen) {
           const backoff =
             e.failures > 0
@@ -269,17 +278,17 @@ export class DevelopPersistence {
 }
 
 /** The app-wide instance. `configure` wires the store-facing side effects once, from React. */
-let errorSink: (message: string | null) => void = () => {};
+let errorSink: (images: number[]) => void = () => {};
 let thumbSink: ((imageId: number) => void) | undefined;
 
 export const developPersistence = new DevelopPersistence(
   (id, params, touchCount) => developSetEdit(id, params, touchCount),
-  (message) => errorSink(message),
+  (images) => errorSink(images),
   (id) => thumbSink?.(id),
 );
 
 export function configureDevelopPersistence(opts: {
-  onError: (message: string | null) => void;
+  onError: (images: number[]) => void;
   afterSave?: (imageId: number) => void;
 }): void {
   errorSink = opts.onError;

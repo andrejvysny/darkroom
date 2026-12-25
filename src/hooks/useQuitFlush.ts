@@ -19,7 +19,7 @@ import { useAppStore } from "../store/app";
  * `ok` is a real dirty check, not just "the promise resolved": a failed save is swallowed into the
  * retry schedule rather than rejecting, so `flushAll()` resolving proves nothing on its own —
  * `hasPending()` is what says whether anything is still unsaved. `ok: false` cancels this quit
- * attempt and leaves the error banner up; quitting again within 30 s exits regardless.
+ * attempt and leaves the error banner up. Each subsequent quit retries the barrier.
  *
  * Registered once app-wide — never torn down on view changes.
  */

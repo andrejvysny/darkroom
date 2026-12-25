@@ -721,6 +721,7 @@ const HANDLERS: Record<string, (p: Record<string, unknown>) => unknown> = {
   },
   // Returns the committed revision, incrementing per image like the real catalog.
   develop_set_edit: (p) => {
+    if (window.__darkroomRefuseEdits) throw new Error("Catalog write refused");
     const id = Number(p.imageId);
     const next = (mockEditRevisions.get(id) ?? 0) + 1;
     mockEditRevisions.set(id, next);
@@ -1128,6 +1129,7 @@ declare global {
     __darkroomEmit?: (event: string, payload?: unknown) => void;
     /** Dev-only: make `develop_edit_status` report an unreadable stored edit. */
     __darkroomEditUnreadable?: boolean;
+    __darkroomRefuseEdits?: boolean;
     /** Test one collision without touching a real destination. */
     __darkroomExistingExport?: string;
   }

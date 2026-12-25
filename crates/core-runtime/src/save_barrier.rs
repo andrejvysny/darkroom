@@ -16,23 +16,17 @@
 //!   frontend's flush is itself an ordered `develop_set_edit` job, so a barrier occupying that lane
 //!   could not receive the save it is waiting for.
 //!
-//! The escape hatch is deliberate: the *next* request of the same reason within [`RETRY_GRACE`]
-//! after a barrier that did not reach disk proceeds unconditionally. The user was told the save
-//! failed and asked again, which is an explicit decision to discard the in-memory edit. Grace is
-//! keyed per [`BarrierReason`].
+//! Every request needs a new, verified acknowledgement. A repeated shortcut cannot discard.
 
 use core_db::rusqlite::{named_params, Connection, OptionalExtension};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long to wait for the frontend's ack. The frontend's flush is a real ordered save job
 /// (catalog lock, transaction, event append) that may queue behind other ordered user commands, so
 /// it must fit inside this window; 1.5 s was too tight for that.
 pub const ACK_TIMEOUT: Duration = Duration::from_secs(5);
-/// After a barrier that did not reach disk, a second request inside this window is honoured
-/// unconditionally — see the module docs.
-pub const RETRY_GRACE: Duration = Duration::from_secs(30);
 
 /// Monotonic barrier identity; never reused within a process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -114,12 +108,9 @@ impl BarrierResult {
             BarrierResult::Failed(error) => error.clone(),
             BarrierResult::NoAcknowledgement => format!(
                 "The editor did not acknowledge the save within {} ms, so this {} was cancelled \
-                 and nothing was discarded. Save manually if you can, or {} again within {} s to \
-                 discard unsaved Develop edits.",
+                 and your edits are still pending. Check the disk and try again.",
                 ACK_TIMEOUT.as_millis(),
                 reason.verb(),
-                reason.verb(),
-                RETRY_GRACE.as_secs(),
             ),
         }
     }
@@ -138,8 +129,6 @@ pub struct Ticket {
 
 /// What claiming the barrier decided.
 pub enum Begin {
-    /// Let the caller exit now (the grace window: the user already chose to discard).
-    Proceed,
     /// A barrier is already running; this request must not escape on its own.
     Hold,
     /// Run the barrier with this ticket.
@@ -153,10 +142,9 @@ struct State {
     running: Option<(BarrierId, SyncSender<Message>)>,
     /// A barrier has been claimed (possibly not yet waiting) and not yet settled.
     claimed: bool,
-    last_failure: Option<(BarrierReason, Instant)>,
 }
 
-/// One barrier at a time, plus the grace window that keeps a broken disk from trapping the app.
+/// Only one barrier may coordinate saves at a time.
 #[derive(Default)]
 pub struct SaveBarrier {
     state: Mutex<State>,
@@ -175,17 +163,10 @@ impl SaveBarrier {
     }
 
     /// Claim the barrier for this request.
-    pub fn begin(&self, reason: BarrierReason) -> Begin {
+    pub fn begin(&self, _reason: BarrierReason) -> Begin {
         let mut st = self.lock();
         if st.claimed {
             return Begin::Hold;
-        }
-        if st
-            .last_failure
-            .is_some_and(|(failed, t)| failed == reason && t.elapsed() < RETRY_GRACE)
-        {
-            st.last_failure = None;
-            return Begin::Proceed;
         }
         st.next_id += 1;
         let id = BarrierId(st.next_id);
@@ -216,18 +197,11 @@ impl SaveBarrier {
             .is_some_and(|tx| tx.try_send(Message::Cancelled).is_ok())
     }
 
-    /// Record how a barrier ended. A success clears an older failure: once everything is on disk,
-    /// nothing may skip the barrier. Also the way to release a claimed ticket that never ran.
-    pub fn settle(&self, reason: BarrierReason, result: &BarrierResult) {
+    /// Release a claimed ticket, including one whose worker could not start.
+    pub fn settle(&self, _reason: BarrierReason, _result: &BarrierResult) {
         let mut st = self.lock();
         st.claimed = false;
         st.running = None;
-        st.last_failure = match result {
-            BarrierResult::Flushed => None,
-            BarrierResult::Failed(_) | BarrierResult::NoAcknowledgement => {
-                Some((reason, Instant::now()))
-            }
-        };
     }
 
     /// Coordinate one barrier: ask the frontend to flush (`request_flush`, given the id to echo),
@@ -343,25 +317,31 @@ mod tests {
     }
 
     #[test]
-    fn silence_is_no_acknowledgement_and_a_repeat_within_grace_discards_once() {
+    fn a_repeated_quit_after_timeout_requires_a_fresh_acknowledgement() {
         let b = SaveBarrier::new();
         assert_eq!(
             silent(&b, BarrierReason::Quit),
             BarrierResult::NoAcknowledgement
         );
-        assert!(matches!(b.begin(BarrierReason::Quit), Begin::Proceed));
+        assert_eq!(
+            silent(&b, BarrierReason::Quit),
+            BarrierResult::NoAcknowledgement
+        );
         assert!(matches!(b.begin(BarrierReason::Quit), Begin::Start(_)));
     }
 
     #[test]
-    fn grace_does_not_cross_barrier_reasons() {
+    fn neither_restart_nor_quit_can_bypass_a_failed_save() {
         let b = SaveBarrier::new();
         silent(&b, BarrierReason::UpdaterRestart);
         assert!(matches!(b.begin(BarrierReason::Quit), Begin::Start(_)));
 
         let b = SaveBarrier::new();
         silent(&b, BarrierReason::Quit);
-        assert!(matches!(b.begin(BarrierReason::Quit), Begin::Proceed));
+        assert_eq!(
+            silent(&b, BarrierReason::Quit),
+            BarrierResult::NoAcknowledgement
+        );
         assert!(matches!(
             b.begin(BarrierReason::UpdaterRestart),
             Begin::Start(_)

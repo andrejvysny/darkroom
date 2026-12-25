@@ -7,6 +7,7 @@ import PresetsPanel from "./PresetsPanel";
 import HistoryPanel from "./HistoryPanel";
 import CreatePresetDialog from "./CreatePresetDialog";
 import ImportReportModal from "./ImportReportModal";
+import { developPersistence } from "../../lib/developPersistence";
 import { useDevelop } from "./useDevelop";
 import { usePresets } from "./usePresets";
 import { useHistory } from "./useHistory";
@@ -232,6 +233,10 @@ export default function DevelopView() {
           data-testid="develop-save-error"
           role="status"
           style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
             padding: "6px 12px",
             fontSize: 12,
             color: "var(--color-t1)",
@@ -239,7 +244,17 @@ export default function DevelopView() {
             borderBottom: "1px solid var(--color-line-2)",
           }}
         >
-          {notice}
+          <span>{notice}</span>
+          {!editUnreadable && saveError && (
+            <button
+              type="button"
+              className="btn"
+              style={{ flexShrink: 0 }}
+              onClick={() => void developPersistence.retryFailed()}
+            >
+              Retry save
+            </button>
+          )}
         </div>
       )}
       <div

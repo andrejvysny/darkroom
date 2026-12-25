@@ -6,7 +6,7 @@
 //! the exit is held, the frontend is asked to flush, and the caller proceeds only once the frontend
 //! has acknowledged a successful save.
 //!
-//! The coordination (barrier identity, revision-specific acks, timeout, grace) lives in the
+//! The coordination (barrier identity, revision-specific acks, timeout) lives in the
 //! Tauri-free [`core_runtime::save_barrier`]; this module is the thin adapter that emits the flush
 //! request, receives `develop_flush_ack`, and verifies the claimed revisions against the catalog.
 //! The coordinator always runs on a worker thread, never on the ordered `UserCommand` lane: the
@@ -20,15 +20,10 @@
 //!   or gone, and we cannot tell "nothing was pending" from "the newest edit is still in memory".
 //!
 //! All of these are handled the same way by the caller: only `Flushed` lets the process leave. A
-//! timeout cancels the exit the same way a failed flush does: the failure is remembered,
-//! `app:save-barrier` is emitted so the UI can offer retry / cancel / quit-anyway, and the app
-//! stays open.
+//! timeout cancels the exit the same way a failed flush does: the editor stays open,
+//! `app:save-barrier` is emitted so the UI can explain the failure.
 //!
-//! The escape hatch is deliberately kept: the *next* request within `RETRY_GRACE` proceeds
-//! unconditionally. The user has been told the save failed and asked again, which is an explicit
-//! decision to discard the in-memory edit — a failing disk must never hold someone hostage in their
-//! own editor. It is keyed per [`BarrierReason`]: grace earned by discarding a warned
-//! updater-restart never lets a ⌘Q leave with unsaved edits the quit never warned about.
+//! A second quit or updater restart retries the save. It never authorizes discard.
 //!
 //! Mirroring the committed edits into the sidecars beside the RAWs is *not* part of the barrier:
 //! `core_library::save_edit_with_intent` commits the intent in the same transaction as the edit, so
@@ -47,7 +42,7 @@ use crate::state::AppState;
 /// Event the frontend listens for; it replies with the `develop_flush_ack` command.
 const FLUSH_EVENT: &str = "app:flush-edits";
 // `app:save-barrier` is announced when a barrier did not reach disk, so the UI can say why and
-// offer the choices (retry, cancel, or ask again to discard). It is emitted by name at the call
+// explain how to retry the save. It is emitted by name at the call
 // site on purpose: the parity scanner reads event topics out of the `emit` call sites.
 
 /// Payload of `app:flush-edits`: the frontend echoes `barrier_id` back in `develop_flush_ack`.
@@ -169,8 +164,6 @@ fn coordinate(app: &AppHandle, ticket: Ticket, reason: BarrierReason) -> Barrier
 /// caller's executor thread. The caller decides what a non-`Flushed` result means for it.
 pub async fn run_save_barrier(app: &AppHandle, reason: BarrierReason) -> BarrierResult {
     let ticket = match app.state::<AppState>().quit.begin(reason) {
-        // The grace window: the user already chose to discard.
-        Begin::Proceed => return BarrierResult::Flushed,
         Begin::Hold => {
             return BarrierResult::Failed(
                 "A save is already in progress; try again once it finishes.".to_string(),
@@ -215,7 +208,6 @@ pub fn on_exit_requested(app: &AppHandle, code: Option<i32>) -> bool {
     // Claimed here, on the thread that receives the exit request: a second ⌘Q arriving while the
     // coordinator is starting must see the barrier already claimed, or it would escape it.
     let ticket = match app.state::<AppState>().quit.begin(BarrierReason::Quit) {
-        Begin::Proceed => return false,
         Begin::Hold => return true,
         Begin::Start(ticket) => ticket,
     };
