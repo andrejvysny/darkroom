@@ -90,18 +90,20 @@ fn catalog_with_two_images(tag: &str) -> Option<(Scratch, ImageId, ImageId)> {
     let b = library.join("_B.CR3");
     fs::copy(&fixture, &a).unwrap();
     fs::copy(&fixture, &b).unwrap();
+    // An empty ISO BMFF free-space box distinguishes B without changing pixels.
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&b)
+        .unwrap()
+        .write_all(b"\0\0\0\x08free")
+        .unwrap();
     let db = Db::open(&scratch.catalog()).unwrap();
     let thumbs = ThumbCache::new(scratch.0.join("thumbs")).unwrap();
     let folder = add_root(&db.conn, &library).unwrap();
     let mut ids = [0_i64; 2];
     for (slot, path) in ids.iter_mut().zip([&a, &b]) {
-        let mut processed = process_file(path, &thumbs, 256).expect("process fixture copy");
-        if path == &b {
-            // Same bytes, so give B its own identity: the library must hold two real rows.
-            processed.content_hash = [0xbb; 32];
-            processed.content_hash_hex = "bb".repeat(32);
-            processed.capture_fingerprint = None;
-        }
+        let processed = process_file(path, &thumbs, 256).expect("process fixture copy");
         *slot = insert_image(&db.conn, folder, 0, &processed)
             .unwrap()
             .expect("fixture copy indexed");
@@ -361,4 +363,29 @@ fn a_saved_edit_is_mirrored_to_a_sidecar_beside_the_raw() {
         core_library::sidecar::read_sidecar(&raw.to_string_lossy()).is_some(),
         "joining the mirror left the published file in place"
     );
+}
+
+#[test]
+fn switch_and_immediate_quit_during_debounce_keep_both_revisions() {
+    let Some((scratch, a, b)) = catalog_with_two_images("immediate") else {
+        return;
+    };
+    let mut rig = Rig::open(&scratch.catalog());
+    rig.select(a);
+    rig.edit(EditIntent::SetExposure(0.7));
+    rig.edit(EditIntent::SetExposure(1.3));
+    rig.select(b);
+    rig.edit(EditIntent::SetExposure(-0.4));
+    let before = Instant::now();
+    rig.quit();
+    assert!(rig.app.is_shutdown_complete(), "{:?}", rig.snap().error);
+    eprintln!("headless quit {:?}", before.elapsed());
+    drop(rig);
+    let mut again = Rig::open(&scratch.catalog());
+    for (id, exposure) in [(a, 1.3), (b, -0.4)] {
+        again.select(id);
+        assert_eq!(again.exposure(), exposure);
+        assert_eq!(stored(&scratch.catalog(), id).unwrap().1, 1);
+    }
+    again.quit();
 }
