@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 
 use core_app::export::ExportFormat;
@@ -66,9 +66,9 @@ pub type ExportBody =
     dyn Fn(&ExportJob, &ExportItem, &AtomicBool) -> Result<Outcome, String> + Send + Sync + 'static;
 
 pub struct ExportWorker {
-    jobs: Option<Sender<ExportJob>>,
+    jobs: Option<Sender<(ExportJob, Arc<AtomicBool>)>>,
     events: Receiver<ExportEvent>,
-    cancel: Arc<AtomicBool>,
+    pending: Mutex<Vec<Weak<AtomicBool>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -80,15 +80,12 @@ impl ExportWorker {
     }
 
     pub fn start(body: Arc<ExportBody>, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
-        let (jobs, job_rx) = mpsc::channel::<ExportJob>();
+        let (jobs, job_rx) = mpsc::channel::<(ExportJob, Arc<AtomicBool>)>();
         let (tx, events) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = Arc::clone(&cancel);
         let thread = std::thread::Builder::new()
             .name("export".into())
             .spawn(move || {
-                for job in job_rx {
-                    worker_cancel.store(false, Ordering::SeqCst);
+                for (job, worker_cancel) in job_rx {
                     run_job(&job, &*body, &worker_cancel, &tx, &*wake);
                 }
             })
@@ -96,23 +93,37 @@ impl ExportWorker {
         Ok(Self {
             jobs: Some(jobs),
             events,
-            cancel,
+            pending: Mutex::default(),
             thread: Some(thread),
         })
     }
 
     /// Queue a job. The host starts one at a time (its view is `Running` until `Finished`).
     pub fn start_job(&self, job: ExportJob) -> Result<(), String> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Register before enqueue. A stop that races dequeue must remain latched.
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.retain(|job| job.strong_count() > 0);
+        pending.push(Arc::downgrade(&cancel));
         self.jobs
             .as_ref()
             .ok_or_else(|| "the export worker has stopped".to_owned())?
-            .send(job)
+            .send((job, cancel))
             .map_err(|_| "the export worker has stopped".to_owned())
     }
 
     /// Skip every photo not yet started and stop the running one at its next stage boundary.
     pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::SeqCst);
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for job in pending.drain(..).filter_map(|weak| weak.upgrade()) {
+            job.store(true, Ordering::SeqCst);
+        }
     }
 
     pub fn drain(&self) -> Vec<ExportEvent> {
@@ -120,7 +131,7 @@ impl ExportWorker {
     }
 
     pub fn shutdown(&mut self) -> Result<(), String> {
-        self.cancel.store(true, Ordering::SeqCst);
+        self.cancel();
         self.jobs = None;
         match self.thread.take().map(JoinHandle::join) {
             Some(Err(_)) => Err("the export worker thread panicked".into()),

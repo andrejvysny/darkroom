@@ -157,3 +157,42 @@ fn open_doc_params_apply_to_the_open_image_only() {
     assert_eq!(none, DevelopParams::default());
     assert!(render::resolve_params(None, ImageId(2), || Err("bad".into())).is_err());
 }
+
+#[test]
+fn cancel_is_latched_before_dequeue_and_does_not_leak_into_the_next_batch() {
+    use std::sync::Barrier;
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let body: Arc<ExportBody> = {
+        let (entered, release, calls) = (entered.clone(), release.clone(), calls.clone());
+        Arc::new(move |_, _, cancel| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                entered.wait();
+                release.wait();
+                assert!(cancel.load(Ordering::SeqCst));
+                return Ok(Outcome::Cancelled);
+            }
+            Ok(Outcome::Written)
+        })
+    };
+    let mut worker = ExportWorker::start(body, Arc::new(|| {})).unwrap();
+    worker.start_job(job(1)).unwrap();
+    entered.wait();
+    worker.start_job(job(3)).unwrap();
+    worker.cancel();
+    worker.cancel();
+    worker.start_job(job(1)).unwrap();
+    release.wait();
+    let mut outcomes = vec![];
+    while outcomes.len() < 3 {
+        if let ExportEvent::Finished { done, .. } =
+            worker.events.recv_timeout(Duration::from_secs(10)).unwrap()
+        {
+            outcomes.push(done);
+        }
+    }
+    worker.shutdown().unwrap();
+    assert_eq!(outcomes, [0, 0, 1]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}

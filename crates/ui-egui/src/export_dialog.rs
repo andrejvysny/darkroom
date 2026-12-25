@@ -249,7 +249,17 @@ fn status(ui: &mut Ui, view: &ExportView) {
             total,
         } => progress(
             ui,
-            format!("Exporting {} / {total}…", done + failed),
+            {
+                let completed = done + failed;
+                let name = view
+                    .targets
+                    .get(completed)
+                    .map_or("Finishing", |t| t.filename.as_str());
+                format!(
+                    "{name} · {completed} of {total} finished · {} remaining",
+                    total.saturating_sub(completed)
+                )
+            },
             done + failed,
             *total,
         ),
