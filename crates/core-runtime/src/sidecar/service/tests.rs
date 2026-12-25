@@ -21,7 +21,7 @@ fn save(db: &SharedDb, id: i64) {
         .unwrap();
 }
 
-/// A real file on disk plus a `present` row in `db`; `tag` is the content-hash byte. Image id back.
+/// A real file on disk plus a `present` row in `db`; `tag` is the repeated file byte. Image id back.
 fn insert(db: &SharedDb, dir: &Path, tag: u8, filename: &str) -> i64 {
     let path = dir.join(filename);
     std::fs::write(&path, vec![tag; 64]).unwrap();
@@ -31,7 +31,11 @@ fn insert(db: &SharedDb, dir: &Path, tag: u8, filename: &str) -> i64 {
             "INSERT INTO images(content_hash, file_size, path, original_filename,
                                 status, capture_date, imported_at)
              VALUES (?1, 64, ?2, ?3, 'present', 1000, 0)",
-            params![vec![tag; 32], path.display().to_string(), filename],
+            params![
+                &core_raw::content_hash(&[tag; 64])[..],
+                path.display().to_string(),
+                filename
+            ],
         )
         .unwrap();
     db.conn.last_insert_rowid()

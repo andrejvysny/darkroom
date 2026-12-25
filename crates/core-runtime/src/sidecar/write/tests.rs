@@ -36,7 +36,7 @@ impl Fix {
         }
     }
 
-    /// Real file + `present` row on disk; `tag` is the content-hash byte. Returns the image id.
+    /// Real file + `present` row on disk; `tag` is the repeated file byte. Returns the image id.
     pub fn insert_image(&self, tag: u8, filename: &str) -> i64 {
         let path = self.dir.join(filename);
         std::fs::write(&path, vec![tag; 64]).unwrap();
@@ -46,7 +46,11 @@ impl Fix {
                 "INSERT INTO images(content_hash, file_size, path, original_filename,
                                     status, capture_date, imported_at)
                  VALUES (?1, 64, ?2, ?3, 'present', 1000, 0)",
-                params![vec![tag; 32], path.display().to_string(), filename],
+                params![
+                    &core_raw::content_hash(&[tag; 64])[..],
+                    path.display().to_string(),
+                    filename
+                ],
             )
             .unwrap();
         db.conn.last_insert_rowid()
@@ -62,7 +66,7 @@ impl Fix {
 
     fn key(&self, tag: u8, filename: &str) -> SourceKey {
         SourceKey {
-            hash: (0..32).map(|_| format!("{tag:02x}")).collect(),
+            hash: core_raw::hex(&core_raw::content_hash(&[tag; 64])),
             path: self.path(filename),
         }
     }
@@ -96,7 +100,7 @@ impl Fix {
             .conn
             .execute(
                 "UPDATE images SET content_hash = ?2 WHERE id = ?1",
-                params![id, vec![tag; 32]],
+                params![id, &core_raw::content_hash(&[tag; 64])[..]],
             )
             .unwrap();
     }
@@ -405,5 +409,18 @@ fn stale_publication_and_failed_staging_leave_no_temp() {
     )
     .unwrap();
     assert!(matches!(outcome, SidecarOutcome::Failed(_)), "{outcome:?}");
+    assert_no_publication(&f);
+}
+
+#[test]
+fn replacement_before_watcher_notification_never_receives_old_sidecar() {
+    let f = Fix::new("disk-replacement");
+    let id = f.insert_image(7, "shot.cr3");
+    let result = write_one(&f.gate, &f.db, id, &production_write, &|| {
+        std::fs::write(f.path("shot.cr3"), [8; 64]).unwrap()
+    })
+    .unwrap();
+    assert!(matches!(result, SidecarOutcome::Unavailable));
+    assert!(f.sidecar("shot.cr3").is_none());
     assert_no_publication(&f);
 }

@@ -165,6 +165,7 @@ fn a_renamed_source_requeues_the_intent_and_retries_now() {
             .conn
             .query_row("SELECT path FROM images WHERE id = ?1", [a], |r| r.get(0))
             .unwrap();
+        std::fs::rename(&old, old.replace("a.cr3", "b.cr3")).unwrap();
         db.conn
             .execute(
                 "UPDATE images SET path = ?2, original_filename = 'b.cr3' WHERE id = ?1",
