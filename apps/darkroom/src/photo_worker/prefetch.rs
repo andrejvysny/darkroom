@@ -224,7 +224,7 @@ pub(crate) fn decode_full(request: &WarmRequest, cancel: &Cancel<'_>) -> Option<
     if cancel.is_cancelled() {
         return None;
     }
-    let raw = core_raw::source_from_path(&request.path).ok()?;
+    let raw = core_raw::source_from_verified_path(&request.path, &request.content_hash).ok()?;
     if cancel.is_cancelled() {
         return None;
     }

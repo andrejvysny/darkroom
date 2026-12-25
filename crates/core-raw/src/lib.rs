@@ -65,3 +65,6 @@ pub fn source_from_bytes(bytes: Arc<Vec<u8>>, path: &Path) -> RawSource {
 pub fn source_from_path(path: &Path) -> std::io::Result<RawSource> {
     RawSource::new(path)
 }
+
+mod verified;
+pub use verified::{source_from_verified_path, verify_file, WarmSource};

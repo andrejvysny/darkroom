@@ -95,6 +95,10 @@ fn prepare_image(
     ctl: &Ctl<'_>,
 ) -> Result<Option<Arc<PreparedImage>>, String> {
     if let Some(prepared) = cache.get(source).cloned() {
+        cache
+            .verified
+            .check(path, &source.1)
+            .map_err(|e| format!("Cannot reuse {}. {e}", path.display()))?;
         cache.timings.prepared_cache_hit = true;
         return Ok(Some(prepared));
     }
@@ -104,11 +108,15 @@ fn prepare_image(
         .as_ref()
         .and_then(|handoff| handoff.take_matching(source));
     let linear = if let Some(linear) = promoted {
+        cache
+            .verified
+            .check(path, &source.1)
+            .map_err(|e| format!("Cannot reuse {}. {e}", path.display()))?;
         cache.timings.prefetch_hit = true;
         linear
     } else {
         let started = Instant::now();
-        let raw = core_raw::source_from_path(path).map_err(|error| {
+        let raw = core_raw::source_from_verified_path(path, &source.1).map_err(|error| {
             crate::presence::missing_source_message(path, &error)
                 .unwrap_or_else(|| format!("could not read {}: {error}", path.display()))
         })?;

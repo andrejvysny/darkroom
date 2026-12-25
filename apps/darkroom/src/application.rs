@@ -298,9 +298,11 @@ pub fn photo_probe(
     // drift from the real decode fails the probe.
     let mut reference_params = (*params).clone();
     reference_params.display_referred = core_raw::is_display(&source_path);
-    let source = core_raw::source_from_path(&source_path).map_err(|error| ProbeError::Render {
-        error: format!("reference decode failed: {error}"),
-    })?;
+    let source = core_raw::source_from_verified_path(&source_path, &image.content_hash).map_err(
+        |error| ProbeError::Render {
+            error: format!("reference decode failed: {error}"),
+        },
+    )?;
     let linear = core_raw::develop_linear(&source).map_err(|error| ProbeError::Render {
         error: format!("reference develop failed: {error}"),
     })?;

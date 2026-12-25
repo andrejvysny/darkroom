@@ -13,7 +13,7 @@ use core_model::identity::{ImageId, CURRENT_PROCESS_VERSION};
 use core_model::DevelopParams;
 use core_pipeline::{DevelopPipeline, GpuContext};
 use core_runtime::catalog::CatalogAdapter;
-use core_runtime::export_io::{ensure_not_source, write_new_export};
+use core_runtime::export_io::{ensure_not_source, publish_verified};
 
 /// What the production body needs.
 pub struct ExportDeps {
@@ -56,11 +56,13 @@ pub(super) fn export_one(
     if stopped() {
         return Ok(Outcome::Cancelled);
     }
+    let gate = deps.catalog.publications();
+    let sequence = gate.sequence();
     let (generation, database) = deps
         .catalog
         .shared()
         .map_err(|error| format!("the catalog is not open: {error}"))?;
-    let (path, stored, sources) = {
+    let (path, expected_hash, stored, sources) = {
         let db = database.lock().unwrap_or_else(PoisonError::into_inner);
         let row = core_library::image_by_id(&db.conn, item.image.0)
             .map_err(|error| error.to_string())?
@@ -69,8 +71,18 @@ pub(super) fn export_one(
             .map_err(|error| format!("could not read the edit: {error}"))?;
         let sources =
             core_library::index::all_image_paths(&db.conn).map_err(|error| error.to_string())?;
-        (row.path, stored, sources)
+        (row.path, row.content_hash, stored, sources)
     };
+    let token = gate
+        .capture_at(
+            item.image,
+            core_runtime::publication::SourceKey {
+                path: path.clone(),
+                hash: expected_hash.clone(),
+            },
+            sequence,
+        )
+        .map_err(|_| "Source changed before export".to_string())?;
     let dest = job.dir.join(&item.file_name);
     ensure_not_source(&dest, &sources)?;
     let mut params = resolve_params(job.open_doc.as_ref(), item.image, || {
@@ -88,8 +100,7 @@ pub(super) fn export_one(
         return Ok(Outcome::Cancelled);
     }
 
-    let source = core_raw::source_from_path(Path::new(&path)).map_err(|e| e.to_string())?;
-    let linear = core_raw::develop_linear(&source).map_err(|e| e.to_string())?;
+    let linear = crate::render_source::decode_checked(Path::new(&path), &expected_hash)?;
     // Full-res export needs a source-sized GPU texture; fail with a clear message instead of an
     // opaque pipeline error.
     let max_edge = deps.ctx.max_texture_dim;
@@ -106,6 +117,9 @@ pub(super) fn export_one(
         .pipeline
         .render_cropped_with_ai_coverages(&deps.ctx, &linear, &params, &[])
         .map_err(|e| e.to_string())?;
+    if stopped() {
+        return Ok(Outcome::Cancelled);
+    }
     let (rgba, width, height) = if params.border.is_active() {
         core_pipeline::frame_rgba8(
             &rgba,
@@ -129,12 +143,9 @@ pub(super) fn export_one(
     if !deps.catalog.is_current(generation) {
         return Err("the catalog was closed during the export".into());
     }
-    let sources = {
-        let db = database.lock().unwrap_or_else(PoisonError::into_inner);
-        core_library::index::all_image_paths(&db.conn).map_err(|error| error.to_string())?
-    };
-    ensure_not_source(&dest, &sources)?;
-    write_new_export(&dest, &bytes)?;
+    if !publish_verified(&gate, &token, &database, &dest, &bytes, stopped)? {
+        return Ok(Outcome::Cancelled);
+    }
     log_export(&database, item.image, &params, job.format, quality);
     Ok(Outcome::Written)
 }
@@ -168,4 +179,80 @@ fn log_export(
     if let Err(error) = core_library::append_event(&db.conn, &event) {
         eprintln!("export event not logged: {error}");
     }
+}
+
+#[test]
+fn export_refuses_replaced_source_bytes() {
+    use core_db::{rusqlite::params, Db};
+    use std::{
+        fs,
+        sync::{Arc, Mutex},
+    };
+    let ctx = match GpuContext::new() {
+        Ok(ctx) => ctx,
+        Err(core_pipeline::PipelineError::NoAdapter)
+            if std::env::var_os("DARKROOM_REQUIRE_GPU").is_none() =>
+        {
+            eprintln!("No GPU available for export test");
+            return;
+        }
+        Err(e) => panic!("GPU initialization failed. {e}"),
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_path_buf();
+    let path = dir.join("source.png");
+    let write = |color: [u8; 3]| {
+        image::RgbImage::from_pixel(32, 32, image::Rgb(color))
+            .save(&path)
+            .unwrap()
+    };
+    write([255, 0, 0]);
+    let original = fs::read(&path).unwrap();
+    let hash = core_raw::content_hash(&original);
+    let db = Db::open_in_memory().unwrap();
+    db.conn
+        .execute(
+            "INSERT INTO images(content_hash,file_size,path,original_filename,status,imported_at)
+        VALUES(?1,?2,?3,'source.png','present',0)",
+            params![&hash[..], original.len() as i64, path.to_str().unwrap()],
+        )
+        .unwrap();
+    let image = ImageId(db.conn.last_insert_rowid());
+    let item = ExportItem {
+        image,
+        file_name: "out.png".into(),
+    };
+    let job = ExportJob {
+        dir: dir.clone(),
+        items: vec![item.clone()],
+        quality: 95,
+        format: ExportFormat::Png,
+        open_doc: None,
+    };
+    let catalog = Arc::new(CatalogAdapter::from_shared(Arc::new(Mutex::new(db))));
+    let pipeline = Arc::new(DevelopPipeline::new(&ctx));
+    let deps = ExportDeps {
+        catalog,
+        ctx,
+        pipeline,
+    };
+    let cancel = AtomicBool::new(false);
+    let out = dir.join(&item.file_name);
+    let pixel = || image::open(&out).unwrap().to_rgb8().get_pixel(16, 16).0;
+    assert_eq!(
+        export_one(&deps, &job, &item, &cancel).unwrap(),
+        Outcome::Written
+    );
+    let control = pixel();
+    assert!(control[0] > 240 && control[1] < 15);
+    fs::remove_file(&out).unwrap();
+    write([0, 255, 0]);
+    let result = export_one(&deps, &job, &item, &cancel);
+    assert!(result.unwrap_err().contains("no longer matches"));
+    assert!(!out.exists());
+    let (_, db) = deps.catalog.shared().unwrap();
+    assert_eq!(
+        core_library::events::event_count(&db.lock().unwrap().conn).unwrap(),
+        1
+    );
 }

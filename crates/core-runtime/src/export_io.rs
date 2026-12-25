@@ -14,6 +14,17 @@ use std::path::Path;
 /// (a truncated JPEG still decodes to a partial image), so the destination either does not exist
 /// or is complete; flushing and syncing must succeed before the rename.
 pub fn write_atomic_with_policy(dest: &Path, bytes: &[u8], replace: bool) -> Result<(), String> {
+    let part = stage(dest, bytes)?;
+    (if replace {
+        part.persist(dest)
+    } else {
+        part.persist_noclobber(dest)
+    })
+    .map(|_| ())
+    .map_err(|e| e.error.to_string())
+}
+
+fn stage(dest: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -25,13 +36,48 @@ pub fn write_atomic_with_policy(dest: &Path, bytes: &[u8], replace: bool) -> Res
         .map_err(|e| e.to_string())?;
     part.write_all(bytes).map_err(|e| e.to_string())?;
     part.as_file().sync_all().map_err(|e| e.to_string())?;
-    (if replace {
-        part.persist(dest)
-    } else {
+    Ok(part)
+}
+
+/// Sync the output and recheck the actual photo before taking the publication fence.
+/// The catalog lock covers only identity lookup and the final atomic name claim.
+/// Returns false if cancellation won before that claim.
+pub fn publish_verified(
+    gate: &crate::publication::PublicationGate,
+    token: &crate::publication::PublicationToken,
+    database: &crate::catalog::SharedDb,
+    dest: &Path,
+    bytes: &[u8],
+    stopped: impl Fn() -> bool,
+) -> Result<bool, String> {
+    if stopped() {
+        return Ok(false);
+    }
+    let part = stage(dest, bytes)?;
+    let sources = {
+        let db = database.lock().map_err(|e| e.to_string())?;
+        core_library::index::all_image_paths(&db.conn).map_err(|e| e.to_string())?
+    };
+    ensure_not_source(dest, &sources)?;
+    core_raw::verify_file(Path::new(&token.key.path), &token.key.hash)
+        .map_err(|e| format!("Cannot verify {}. {e}", token.key.path))?;
+    gate.with_current(token, || {
+        let db = database.lock().map_err(|e| e.to_string())?;
+        let row =
+            core_library::image_by_id(&db.conn, token.image_id.0).map_err(|e| e.to_string())?;
+        if !row.is_some_and(|r| r.path == token.key.path && r.content_hash == token.key.hash) {
+            return Err(
+                "The catalog photo changed during export. Reopen it and try again.".to_string(),
+            );
+        }
+        if stopped() {
+            return Ok(false);
+        }
         part.persist_noclobber(dest)
+            .map_err(|e| format!("Cannot export to {}. {}", dest.display(), e.error))?;
+        Ok(true)
     })
-    .map(|_| ())
-    .map_err(|e| e.error.to_string())
+    .map_err(|_| "The catalog or photo changed during export.".to_string())?
 }
 
 /// Batch photo export has no per-file overwrite confirmation; collisions must preserve both the
@@ -232,5 +278,70 @@ mod tests {
         let day = local_ymd(1_780_000_000);
         assert_eq!(day.len(), 10);
         assert_eq!(&day[4..5], "-");
+    }
+}
+
+#[cfg(test)]
+mod verified_tests {
+    use super::*;
+    use crate::publication::{PublicationGate, SourceKey};
+    use core_model::identity::ImageId;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn cancellation_and_stale_identity_discard_synced_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original.png");
+        let out = dir.path().join("out.png");
+        std::fs::write(&path, b"red").unwrap();
+        let digest = core_raw::content_hash(b"red");
+        let db = core_db::Db::open_in_memory().unwrap();
+        db.conn.execute("INSERT INTO images(content_hash,file_size,path,original_filename,status,imported_at) VALUES(?1,3,?2,'original.png','present',0)",core_db::rusqlite::params![&digest[..],path.to_str().unwrap()]).unwrap();
+        let image = ImageId(db.conn.last_insert_rowid());
+        let database = Arc::new(Mutex::new(db));
+        let gate = PublicationGate::default();
+        let token = gate
+            .capture(
+                image,
+                SourceKey {
+                    hash: core_raw::hex(&digest),
+                    path: path.display().to_string(),
+                },
+            )
+            .unwrap();
+        let publish = |stop: &dyn Fn() -> bool| {
+            publish_verified(&gate, &token, &database, &out, b"render", stop)
+        };
+        let calls = std::cell::Cell::new(0);
+        assert!(!publish(&|| {
+            calls.set(calls.get() + 1);
+            calls.get() == 2
+        })
+        .unwrap());
+        assert_eq!(calls.get(), 2);
+        std::fs::write(&path, b"green").unwrap();
+        assert!(publish(&|| false)
+            .unwrap_err()
+            .contains("no longer matches"));
+        std::fs::write(&path, b"red").unwrap();
+        database
+            .lock()
+            .unwrap()
+            .conn
+            .execute("UPDATE images SET path='relinked.png'", [])
+            .unwrap();
+        assert!(publish(&|| false).unwrap_err().contains("photo changed"));
+        database
+            .lock()
+            .unwrap()
+            .conn
+            .execute("UPDATE images SET path=?1", [path.to_str().unwrap()])
+            .unwrap();
+        gate.invalidate_all();
+        assert!(publish(&|| false)
+            .unwrap_err()
+            .contains("catalog or photo changed"));
+        assert!(!out.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

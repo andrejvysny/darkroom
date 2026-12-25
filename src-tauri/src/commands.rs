@@ -9,7 +9,7 @@ use core_library::{
     QueryParams, UserLabels,
 };
 use core_pipeline::{DevelopParams, Histogram};
-use core_runtime::export_io::{ensure_not_source, write_atomic_with_policy, write_new_export};
+use core_runtime::export_io::{ensure_not_source, publish_verified, write_atomic_with_policy};
 use core_runtime::presets::{
     self, parse_import, sparse_map, validate_sparse_params, PresetEnvelope,
 };
@@ -622,14 +622,15 @@ pub async fn develop_preview_jpeg(
         "develop_preview_jpeg",
         move || {
             let st = app.state::<AppState>();
-            let path = {
+            let source = {
                 let db = st.db.lock().map_err(|e| e.to_string())?;
                 core_library::image_by_id(&db.conn, image_id)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "image not found".to_string())?
-                    .path
             };
-            let src = core_raw::source_from_path(Path::new(&path)).map_err(|e| e.to_string())?;
+            let path = source.path;
+            let src = core_raw::source_from_verified_path(Path::new(&path), &source.content_hash)
+                .map_err(|e| e.to_string())?;
             let thumb = core_raw::thumbnail_jpeg(&src, 2560, 85).map_err(|e| e.to_string())?;
             Ok::<_, String>(tauri::ipc::Response::new(thumb.jpeg))
         },
@@ -702,7 +703,8 @@ pub(crate) fn decode_develop(
     // Display-referred images (JPEG/PNG) bypass the scene-referred base tone operator so an unedited
     // image renders as itself. Intrinsic to the file, so derive it here (never trust persisted edits).
     params.display_referred = core_raw::is_display(Path::new(&path));
-    let src = core_raw::source_from_path(Path::new(&path)).map_err(|e| e.to_string())?;
+    let src =
+        core_raw::source_from_verified_path(Path::new(&path), &hash).map_err(|e| e.to_string())?;
     let lin = decode_develop_source(st, &src, &params)?;
     Ok((hash, params, edit_version, lin))
 }
@@ -904,7 +906,7 @@ pub async fn develop_regen_thumb(app: AppHandle, image_id: i64) -> Result<Option
                     core_model::identity::ImageId(image_id),
                     core_runtime::publication::SourceKey {
                         path: source.path,
-                        hash: source.content_hash,
+                        hash: source.content_hash.clone(),
                     },
                     sequence,
                 )
@@ -1095,7 +1097,7 @@ fn ensure_full_render_cache(
             core_model::identity::ImageId(image_id),
             core_runtime::publication::SourceKey {
                 path: source.path.clone(),
-                hash: source.content_hash,
+                hash: source.content_hash.clone(),
             },
             sequence,
         )
@@ -1120,13 +1122,21 @@ fn ensure_full_render_cache(
         Ok(slot.as_ref().is_some_and(|(id, _)| *id == image_id))
     };
     let _claim = match claim_decode(st, (image_id, false), present, &superseded)? {
-        ClaimOutcome::Warm => return Ok(true),
+        ClaimOutcome::Warm => {
+            st.verified_source
+                .lock()
+                .map_err(|e| e.to_string())?
+                .check(Path::new(&source.path), &source.content_hash)
+                .map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
         ClaimOutcome::Superseded => return Ok(false),
         ClaimOutcome::Decode(claim) => claim,
     };
     {
         let path = source.path;
-        let src = core_raw::source_from_path(Path::new(&path)).map_err(|e| e.to_string())?;
+        let src = core_raw::source_from_verified_path(Path::new(&path), &source.content_hash)
+            .map_err(|e| e.to_string())?;
         let t = Instant::now();
         let lin = core_raw::develop_linear(&src)
             .map_err(|e| e.to_string())?
@@ -1176,7 +1186,7 @@ fn ensure_preview_render_cache(
             core_model::identity::ImageId(image_id),
             core_runtime::publication::SourceKey {
                 path: source.path.clone(),
-                hash: source.content_hash,
+                hash: source.content_hash.clone(),
             },
             sequence,
         )
@@ -1192,7 +1202,14 @@ fn ensure_preview_render_cache(
         Ok(slot.as_ref().is_some_and(|(id, _)| *id == image_id))
     };
     let _claim = match claim_decode(st, (image_id, true), present, &superseded)? {
-        ClaimOutcome::Warm => return Ok(true),
+        ClaimOutcome::Warm => {
+            st.verified_source
+                .lock()
+                .map_err(|e| e.to_string())?
+                .check(Path::new(&source.path), &source.content_hash)
+                .map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
         ClaimOutcome::Superseded => return Ok(false),
         ClaimOutcome::Decode(claim) => claim,
     };
@@ -1205,11 +1222,19 @@ fn ensure_preview_render_cache(
             .map_err(|e| e.to_string())?
             .get(image_id);
         let lin = match cached {
-            Some(lin) => lin,
+            Some(lin) => {
+                st.verified_source
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .check(Path::new(&source.path), &source.content_hash)
+                    .map_err(|e| e.to_string())?;
+                lin
+            }
             None => {
                 let path = source.path;
                 let src =
-                    core_raw::source_from_path(Path::new(&path)).map_err(|e| e.to_string())?;
+                    core_raw::source_from_verified_path(Path::new(&path), &source.content_hash)
+                        .map_err(|e| e.to_string())?;
                 let t = Instant::now();
                 let lin = std::sync::Arc::new(
                     core_raw::develop_linear_preview(&src).map_err(|e| e.to_string())?,
@@ -1580,16 +1605,29 @@ pub async fn export_image(
                 .as_ref()
                 .ok_or_else(|| "GPU export unavailable".to_string())?;
 
-            let path = {
+            let sequence = st.publications.sequence();
+            let source = {
                 let db = st.db.lock().map_err(|e| e.to_string())?;
                 core_library::image_by_id(&db.conn, image_id)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "image not found".to_string())?
-                    .path
             };
+            let token = st
+                .publications
+                .capture_at(
+                    core_model::identity::ImageId(image_id),
+                    core_runtime::publication::SourceKey {
+                        path: source.path.clone(),
+                        hash: source.content_hash.clone(),
+                    },
+                    sequence,
+                )
+                .map_err(|_| "Source changed before export".to_string())?;
+            let path = source.path;
             params.display_referred = core_raw::is_display(Path::new(&path));
 
-            let src = core_raw::source_from_path(Path::new(&path)).map_err(|e| e.to_string())?;
+            let src = core_raw::source_from_verified_path(Path::new(&path), &source.content_hash)
+                .map_err(|e| e.to_string())?;
             // When denoise is enabled for this image, export from the full-res denoised source (raw-domain
             // denoise + amount blend) instead of the plain develop.
             let lin = decode_develop_source(st.inner(), &src, &params)?;
@@ -1627,8 +1665,16 @@ pub async fn export_image(
             }
             .map_err(|e| e.to_string())?;
 
-            ensure_export_destination(st.inner(), Path::new(&dest))?;
-            write_new_export(Path::new(&dest), &bytes)?;
+            if !publish_verified(
+                &st.publications,
+                &token,
+                &st.db,
+                Path::new(&dest),
+                &bytes,
+                || st.workers.is_stopping(),
+            )? {
+                return Err("Export cancelled".into());
+            }
             // Export is the strongest edit-quality endorsement — log it (best-effort, separate lock).
             crate::events::log_event(
                 st.inner(),
@@ -5357,7 +5403,8 @@ mod develop_edit_tests {
 
 #[cfg(test)]
 mod export_tests {
-    use super::{ensure_not_source, write_atomic, write_new_export};
+    use super::{ensure_not_source, write_atomic};
+    use core_runtime::export_io::write_new_export;
     use std::path::PathBuf;
 
     fn tempdir(tag: &str) -> PathBuf {

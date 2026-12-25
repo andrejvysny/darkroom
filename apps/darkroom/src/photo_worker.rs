@@ -2,7 +2,7 @@
 //!
 //! One owned thread holds an `Arc<render_wgpu::Renderer>` built from the host's `GpuContext` and
 //! `DevelopPipeline` (same `wgpu::Device`/`Queue` — no second device, no cross-device copies).
-//! Decode (`core_raw::source_from_path` + `develop_linear`) and `prepare` NEVER run on the UI
+//! Decode (`core_raw::source_from_verified_path` + `develop_linear`) and `prepare` NEVER run on the UI
 //! thread; the worker turns a `PhotoRequest` into a `PhotoResult::Frame` lease published over an
 //! mpsc channel, after which the host is woken through its event-loop proxy.
 //!

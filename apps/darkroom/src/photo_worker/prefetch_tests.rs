@@ -283,3 +283,28 @@ fn shutdown_joins_both_threads_while_the_handoff_is_full() {
     );
     assert!(worker.prefetch_thread.is_none() && worker.thread.is_none());
 }
+
+#[test]
+fn prefetch_refuses_changed_pixels_before_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("neighbor.png");
+    let write = |color: [u8; 3]| {
+        image::RgbImage::from_pixel(32, 32, image::Rgb(color))
+            .save(&path)
+            .unwrap()
+    };
+    write([255, 0, 0]);
+    let request = WarmRequest {
+        image_id: 1,
+        content_hash: core_raw::hex(&core_raw::hash_file(&path).unwrap().0),
+        path: path.clone(),
+    };
+    let prefetch = Prefetch::new(inbox());
+    let cancel = Cancel {
+        prefetch: &prefetch,
+        generation: 0,
+    };
+    assert!(decode_full(&request, &cancel).is_some());
+    write([0, 255, 0]);
+    assert!(decode_full(&request, &cancel).is_none());
+}

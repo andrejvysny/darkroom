@@ -242,7 +242,8 @@ fn prefetch_one(st: &AppState, image_id: i64, my_gen: u64) -> Result<bool, Strin
         Ok(token) => token,
         Err(_) => return Ok(false),
     };
-    let src = core_raw::source_from_path(Path::new(&key.path)).map_err(|e| e.to_string())?;
+    let src = core_raw::source_from_verified_path(Path::new(&key.path), &key.hash)
+        .map_err(|e| e.to_string())?;
     let lin = core_raw::develop_linear_preview(&src).map_err(|e| e.to_string())?;
     let published = st
         .publications
