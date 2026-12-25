@@ -164,7 +164,7 @@ fn import_fixture(preexisting_copy: bool) {
     } else {
         fs::write(subdir.join("test.CR3.part"), b"other operation").unwrap();
     }
-    let thumbs = ThumbCache::new(&root.path().join("thumbs")).unwrap();
+    let thumbs = ThumbCache::new(root.path().join("thumbs")).unwrap();
     let db = Mutex::new(Db::open_in_memory().unwrap());
     let stats = import(
         &db,
@@ -220,7 +220,7 @@ fn no_exif_date_routes_and_indexes_by_original_mtime() {
             .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(timestamp))
             .unwrap();
         let db = Mutex::new(Db::open_in_memory().unwrap());
-        let thumbs = ThumbCache::new(&tmp.path().join("cache")).unwrap();
+        let thumbs = ThumbCache::new(tmp.path().join("cache")).unwrap();
         let root = tmp.path().join("photos");
         let stats = import(
             &db,
@@ -270,7 +270,7 @@ fn interrupted_metadata_is_retryable_across_restart() {
         r#"{{"schemaVersion":1,"contentHash":"{hash}","processVersion":6,
         "develop":{{"exposure":1.5}},"updatedAt":1,"rating":{{"stars":5,"flag":"pick"}},"keywords":["test"]}}"#
     );
-    let thumbs = ThumbCache::new(&root.path().join("thumbs")).unwrap();
+    let thumbs = ThumbCache::new(root.path().join("thumbs")).unwrap();
     let run = |mode| {
         let db = Mutex::new(Db::open(&catalog).unwrap());
         import_files_with_options(
@@ -375,7 +375,7 @@ fn retry_recovers_suffixed_photo_and_rejects_ambiguous_destinations() {
     fs::write(dest.join("a_1.png"), bytes).unwrap();
     fs::write(dest.join("a_2.png"), bytes).unwrap();
     let db = Mutex::new(Db::open_in_memory().unwrap());
-    let cache = ThumbCache::new(&dir.path().join("cache")).unwrap();
+    let cache = ThumbCache::new(dir.path().join("cache")).unwrap();
     let run = || {
         import(
             &db,
@@ -578,7 +578,7 @@ fn move_only_trashes_a_durable_unchanged_copy_and_never_replays_removal() {
         if scenario == "pair" {
             fs::write(card.join("test.png.json"),format!(r#"{{"schemaVersion":1,"contentHash":"{hash}","rating":{{"stars":4,"flag":"pick"}},"keywords":[],"updatedAt":1}}"#)).unwrap();
         }
-        let cache = ThumbCache::new(&dir.path().join("cache")).unwrap();
+        let cache = ThumbCache::new(dir.path().join("cache")).unwrap();
         let path = dir.path().join("test.db");
         let mode = match scenario {
             "copy" => ImportMode::Copy,
@@ -699,7 +699,7 @@ fn process_exit_after_catalog_commit_leaves_both_copies_and_retry_skips() {
     if let Some(dir) = std::env::var_os(CHILD) {
         let dir = Path::new(&dir);
         let db = Mutex::new(Db::open(&dir.join("catalog.db")).unwrap());
-        let cache = ThumbCache::new(&dir.join("cache")).unwrap();
+        let cache = ThumbCache::new(dir.join("cache")).unwrap();
         struct BeforeRemoval;
         impl core_import::ImportControl for BeforeRemoval {
             fn should_stop(&self) -> bool {
@@ -745,7 +745,7 @@ fn process_exit_after_catalog_commit_leaves_both_copies_and_retry_skips() {
         .unwrap()
         .unwrap();
     assert_eq!(fs::read(image.path).unwrap(), bytes);
-    let cache = ThumbCache::new(&dir.path().join("cache")).unwrap();
+    let cache = ThumbCache::new(dir.path().join("cache")).unwrap();
     let stats = import(
         &db,
         &cache,
