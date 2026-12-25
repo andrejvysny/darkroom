@@ -1,6 +1,7 @@
 //! IPC command handlers. Heavy/DB work runs on `spawn_blocking`; state is fetched via the
 //! `AppHandle` inside the blocking closure (never held across `.await`).
 
+use crate::export_io::{ensure_not_source, write_atomic_with_policy, write_new_export};
 use crate::state::{AppState, GpuRender};
 use core_library::{
     CaptionRow, CollectionRow, DateTreeYear, DetectionRow, FacetRow, FolderRow, ImageFaceRow,
@@ -1180,25 +1181,21 @@ pub async fn develop_histogram(
 
 // ---------- Export ----------
 
-/// Write `bytes` to `dest` atomically: a `.part` sibling first, then rename into place.
-///
-/// A half-written export is indistinguishable from a finished one — to the user browsing the
-/// folder, and to any tool that opens it (a truncated JPEG still decodes to a partial image). The
-/// rename is atomic within a filesystem, so the destination either does not exist or is complete.
-/// Matches `core_raw::hdr_file` / `core_library::sidecar`.
-fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    let part = dest.with_extension(match dest.extension().and_then(|e| e.to_str()) {
-        Some(ext) => format!("{ext}.part"),
-        None => "part".to_string(),
-    });
-    std::fs::write(&part, bytes).map_err(|e| {
-        let _ = std::fs::remove_file(&part);
-        e.to_string()
-    })?;
-    std::fs::rename(&part, dest).map_err(|e| {
-        let _ = std::fs::remove_file(&part);
-        e.to_string()
-    })
+/// Protect every catalog source, including another image or a symlink alias, before publishing an
+/// export. The DB lock covers only path lookup; filesystem resolution happens after it is released.
+fn ensure_export_destination(st: &AppState, dest: &Path) -> Result<(), String> {
+    let sources: Vec<String> = {
+        let db = st.db.lock().map_err(|e| e.to_string())?;
+        let mut stmt = db
+            .conn
+            .prepare("SELECT path FROM images")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+    };
+    ensure_not_source(dest, &sources)
 }
 
 /// Export a single image at full resolution through the develop pipeline to `dest`.
@@ -1216,6 +1213,7 @@ pub async fn export_image(
     let quality = quality.unwrap_or(92).clamp(1, 100);
     tauri::async_runtime::spawn_blocking(move || {
         let st = app.state::<AppState>();
+        ensure_export_destination(st.inner(), Path::new(&dest))?;
         let gpu = st
             .gpu
             .as_ref()
@@ -1283,7 +1281,9 @@ pub async fn export_image(
         }
         .map_err(|e| e.to_string())?;
 
-        write_atomic(Path::new(&dest), &bytes)?;
+        // A catalog entry may have changed during the render.
+        ensure_export_destination(st.inner(), Path::new(&dest))?;
+        write_new_export(Path::new(&dest), &bytes)?;
         // Export is the strongest edit-quality endorsement — log it (best-effort, separate lock).
         crate::events::log_event(
             st.inner(),
@@ -3711,7 +3711,7 @@ pub async fn presets_export(
             params: serde_json::from_str(&p.params).map_err(|e| e.to_string())?,
         };
         let json = serde_json::to_string_pretty(&env).map_err(|e| e.to_string())?;
-        write_atomic(Path::new(&dest_path), json.as_bytes())?;
+        write_atomic_with_policy(Path::new(&dest_path), json.as_bytes(), true)?;
         Ok(())
     })
     .await
@@ -4279,6 +4279,9 @@ pub fn hdr_cancel(app: AppHandle) {
 pub async fn hdr_export_dng(app: AppHandle, image_id: i64, dest: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let st = app.state::<AppState>();
+        // Keep the watcher from cataloguing an existing export between the source-path check and
+        // atomic replacement. A newly catalogued file would otherwise become a protected source.
+        let _watch_guard = crate::watch::ImportGuard::new(app.clone());
         let (path, format) = {
             let db = st.db.lock().map_err(|e| e.to_string())?;
             db.conn
@@ -4298,11 +4301,8 @@ pub async fn hdr_export_dng(app: AppHandle, image_id: i64, dest: String) -> Resu
         let lin = core_raw::hdr_file::read_hdr_linear(&bytes).map_err(|e| e.to_string())?;
         let meta = core_raw::hdr_file::read_hdr_meta(&bytes);
         let dest_path = Path::new(&dest);
-        core_raw::write_hdr_dng(dest_path, &lin, &meta).map_err(|e| {
-            // The writer stages through `.part` + rename; a failure can still leave the part file.
-            let _ = std::fs::remove_file(dest_path.with_extension("dng.part"));
-            e.to_string()
-        })
+        ensure_export_destination(st.inner(), dest_path)?;
+        core_raw::write_hdr_dng(dest_path, &lin, &meta).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -4428,50 +4428,5 @@ mod develop_edit_tests {
         obj.insert("exposure".into(), serde_json::json!("very bright"));
         let json = serde_json::to_string(&v).unwrap();
         assert!(stored_edit_is_unreadable(Some(&json)));
-    }
-}
-
-#[cfg(test)]
-mod export_tests {
-    use super::write_atomic;
-    use std::path::PathBuf;
-
-    fn tempdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("dr-export-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
-    /// The point of the `.part` dance: the destination is either absent or complete, and no debris
-    /// is left beside it for a startup sweep to reason about.
-    #[test]
-    fn leaves_no_part_file_behind() {
-        let dir = tempdir("ok");
-        let dest = dir.join("photo.jpg");
-        write_atomic(&dest, b"finished").unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), b"finished");
-        assert!(!dir.join("photo.jpg.part").exists());
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// Re-exporting over an existing file must replace it, not fail on the rename.
-    #[test]
-    fn overwrites_an_existing_export() {
-        let dir = tempdir("over");
-        let dest = dir.join("photo.jpg");
-        std::fs::write(&dest, b"old").unwrap();
-        write_atomic(&dest, b"new").unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// An unwritable destination directory must surface as an error and leave nothing.
-    #[test]
-    fn a_failed_write_creates_nothing() {
-        let dir = tempdir("fail");
-        let dest = dir.join("missing-subdir").join("photo.jpg");
-        assert!(write_atomic(&dest, b"x").is_err());
-        assert!(!dest.exists());
-        std::fs::remove_dir_all(&dir).ok();
     }
 }
