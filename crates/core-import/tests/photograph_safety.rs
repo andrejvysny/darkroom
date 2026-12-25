@@ -247,3 +247,163 @@ fn no_exif_date_routes_and_indexes_by_original_mtime() {
         }
     }
 }
+
+#[test]
+fn retry_adopts_verified_uncatalogued_copy() {
+    import_fixture(true)
+}
+
+#[test]
+fn interrupted_metadata_is_retryable_across_restart() {
+    use core_import::{import_files_with_options, ImportOptions};
+    let root = tempfile::tempdir().unwrap();
+    let card = root.path().join("card");
+    let lib = root.path().join("lib");
+    let catalog = root.path().join("test.db");
+    fs::create_dir(&card).unwrap();
+    let src = card.join("photo.png");
+    let bytes = include_bytes!("../../../src-tauri/icons/128x128.png");
+    fs::write(&src, bytes).unwrap();
+    let hash = core_raw::hex(&core_raw::content_hash(bytes));
+    let side = card.join("photo.png.json");
+    let json = format!(
+        r#"{{"schemaVersion":1,"contentHash":"{hash}","processVersion":6,
+        "develop":{{"exposure":1.5}},"updatedAt":1,"rating":{{"stars":5,"flag":"pick"}},"keywords":["test"]}}"#
+    );
+    let thumbs = ThumbCache::new(&root.path().join("thumbs")).unwrap();
+    let run = |mode| {
+        let db = Mutex::new(Db::open(&catalog).unwrap());
+        import_files_with_options(
+            &db,
+            &thumbs,
+            &card,
+            std::slice::from_ref(&src),
+            mode,
+            &lib,
+            Pairing::Standalone,
+            None,
+            &ImportOptions {
+                rating: Some(4),
+                keywords: vec!["camera".into()],
+                new_collection: Some("Trip".into()),
+                ..Default::default()
+            },
+            |_, _, _| {},
+            &RunToEnd,
+        )
+        .unwrap()
+    };
+    fs::write(&side, json.replace(&hash, &"aa".repeat(32))).unwrap();
+    assert_eq!(run(ImportMode::Move).failed, 1);
+    assert!(src.exists() && side.exists());
+    fs::write(&side, &json).unwrap();
+    for table in ["keywords", "collection_images"] {
+        let db = Db::open(&catalog).unwrap();
+        db.conn.execute_batch(&format!("CREATE TRIGGER injection BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT,'forced'); END;")).unwrap();
+        drop(db);
+        let stats = run(ImportMode::Copy);
+        assert_eq!((stats.failed, stats.added), (1, 0), "{stats:?}");
+        assert!(stats.failures[0].contains("forced"), "{stats:?}");
+        let db = Db::open(&catalog).unwrap();
+        db.conn.execute_batch("DROP TRIGGER injection").unwrap();
+        for table in [
+            "images",
+            "keywords",
+            "collections",
+            "edits",
+            "sidecar_outbox",
+        ] {
+            assert_eq!(
+                db.conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+        let photos = core_library::enumerate_raws(&lib, true);
+        assert_eq!(photos.len(), 1);
+        assert_eq!(fs::read(&photos[0]).unwrap(), bytes);
+        assert_eq!(
+            fs::read_to_string(sidecar::sidecar_path(photos[0].to_str().unwrap())).unwrap(),
+            json
+        );
+    }
+    let retry = run(ImportMode::Move);
+    assert_eq!((retry.added, retry.source_retained), (1, 1), "{retry:?}");
+    assert!(src.exists() && side.exists());
+    assert_eq!(run(ImportMode::Copy).skipped, 1);
+    let db = Db::open(&catalog).unwrap();
+    let row = core_library::image_by_id(&db.conn, 1).unwrap().unwrap();
+    assert_eq!((row.stars, row.flag.as_str()), (4, "pick"));
+    assert!(edits::get_edit(&db.conn, 1).unwrap().is_some());
+    assert_eq!(
+        core_library::keywords::keywords_for_image(&db.conn, 1)
+            .unwrap()
+            .len(),
+        2
+    );
+    for table in ["images", "collection_images", "sidecar_outbox"] {
+        assert_eq!(
+            db.conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+}
+
+#[test]
+fn retry_recovers_suffixed_photo_and_rejects_ambiguous_destinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let card = dir.path().join("card");
+    let lib = dir.path().join("library");
+    let dest = lib.join("2024/2024-01-01");
+    fs::create_dir_all(&dest).unwrap();
+    fs::create_dir(&card).unwrap();
+    let src = card.join("a.png");
+    let bytes = include_bytes!("../../../src-tauri/icons/128x128.png");
+    fs::write(&src, bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&src)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1704067200))
+        .unwrap();
+    fs::write(dest.join("a.png"), b"unrelated").unwrap();
+    fs::write(dest.join("a_1.png"), bytes).unwrap();
+    fs::write(dest.join("a_2.png"), bytes).unwrap();
+    let db = Mutex::new(Db::open_in_memory().unwrap());
+    let cache = ThumbCache::new(&dir.path().join("cache")).unwrap();
+    let run = || {
+        import(
+            &db,
+            &cache,
+            &card,
+            ImportMode::Copy,
+            &lib,
+            true,
+            Pairing::Standalone,
+            |_, _, _| {},
+            &RunToEnd,
+        )
+        .unwrap()
+    };
+    assert_eq!(run().failed, 1);
+    fs::rename(dest.join("a_2.png"), dir.path().join("outside.png")).unwrap();
+    assert_eq!(run().added, 1);
+    assert_eq!(run().skipped, 1);
+    assert_eq!(fs::read(dest.join("a.png")).unwrap(), b"unrelated");
+    assert!(!dest.join("a_2.png").exists());
+    let db = db.lock().unwrap();
+    assert_eq!(
+        Path::new(
+            &core_library::image_by_id(&db.conn, 1)
+                .unwrap()
+                .unwrap()
+                .path
+        ),
+        dest.join("a_1.png")
+    );
+}

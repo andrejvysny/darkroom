@@ -63,6 +63,24 @@ pub enum OutboxCompletion {
     Gone,
 }
 
+// A metadata-only image has no edits row. Use a distinct revision so a later
+// Develop save always supersedes the pending metadata write.
+const METADATA_ONLY: i64 = -1;
+
+/// Persist an import's rating/flag/keyword changes inside its row transaction.
+pub fn queue_metadata(conn: &Connection, id: i64) -> Result<(), LibError> {
+    conn.execute(
+        "INSERT INTO sidecar_outbox (image_id, edit_revision, content_hash, path, enqueued_at)
+         SELECT i.id, COALESCE(e.revision,?2), i.content_hash, i.path, ?3
+           FROM images i LEFT JOIN edits e ON i.id=e.image_id WHERE i.id=?1
+         ON CONFLICT(image_id) DO UPDATE SET edit_revision=excluded.edit_revision,
+           content_hash=excluded.content_hash,path=excluded.path,enqueued_at=excluded.enqueued_at,
+           attempts=0,last_error=NULL,next_attempt_at=0",
+        params![id, METADATA_ONLY, crate::index::now_epoch()],
+    )?;
+    Ok(())
+}
+
 /// A page of intents that are DUE (`next_attempt_at <= now_ms`), in `(next_attempt_at, enqueued_at,
 /// image_id)` order, strictly after the keyset position `after`.
 ///
@@ -176,6 +194,7 @@ pub fn complete_outbox(conn: &Connection, item: &OutboxItem) -> Result<OutboxCom
     };
     let revision = match revision {
         Some(revision) => revision,
+        None if item.edit_revision == METADATA_ONLY => METADATA_ONLY,
         None => return drop_intent(tx, item, OutboxCompletion::Gone),
     };
     if revision > item.edit_revision {

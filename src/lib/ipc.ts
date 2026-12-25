@@ -384,6 +384,7 @@ export function appDefaultLibrary(): Promise<string | null> {
 export type ImportMode = "copy" | "move" | "reference";
 
 export type ImportStats = {
+  failures: string[];
   sessionId: number;
   total: number;
   added: number;

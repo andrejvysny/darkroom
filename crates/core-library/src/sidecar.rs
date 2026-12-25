@@ -256,6 +256,22 @@ pub fn read_sidecar(image_path: &str) -> Option<Sidecar> {
     serde_json::from_slice::<Sidecar>(&bytes).ok()
 }
 
+/// Keep the exact serialized file alongside the validated snapshot for a no-replace copy.
+pub fn verified_copy(path: &Path, hash: &str) -> Result<Option<(Sidecar, Vec<u8>)>, LibError> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(meta) if !meta.is_file() => {
+            return Err(LibError::Other("Sidecar must be a regular file".into()))
+        }
+        Ok(_) => {}
+    }
+    let bytes = std::fs::read(path)?;
+    let sc = serde_json::from_slice(&bytes)?;
+    validate(&sc, hash)?;
+    Ok(Some((sc, bytes)))
+}
+
 /// Apply a sidecar's state into the catalog for `image_id` (edit + rating + keywords). Additive for
 /// keywords (never removes); overwrites the edit + rating.
 pub fn apply(conn: &Connection, image_id: i64, sc: &Sidecar) -> Result<(), LibError> {
@@ -301,6 +317,16 @@ pub fn hydrate_if_blank(
     let Some(sc) = read_checked(&sidecar_path(image_path))? else {
         return Ok(false);
     };
+    hydrate_snapshot(conn, image_id, image_path, &sc)
+}
+
+/// Import already read and validated this payload while staging outside the catalog lock.
+pub fn hydrate_snapshot(
+    conn: &Connection,
+    image_id: i64,
+    image_path: &str,
+    sc: &Sidecar,
+) -> Result<bool, LibError> {
     let Some(row) = crate::query::image_by_id(conn, image_id)? else {
         return Ok(false);
     };
@@ -317,7 +343,7 @@ pub fn hydrate_if_blank(
     if !blank {
         return Ok(false);
     }
-    apply(conn, image_id, &sc)?;
+    apply(conn, image_id, sc)?;
     Ok(true)
 }
 

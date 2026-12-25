@@ -44,16 +44,17 @@ export async function commitImport(
   const unDone = await listen<ImportStats>("import:done", (ev) => {
     unProgress();
     unDone();
-    const { added, skipped, sourceRetained, paired, unsupported } = ev.payload;
+    const { added, skipped, sourceRetained, paired, unsupported, failed, failures } = ev.payload;
     const retained =
       sourceRetained > 0
-        ? `, ${sourceRetained} original(s) kept (trash failed)`
+        ? `, ${sourceRetained} original(s) retained`
         : "";
+    const errors = failed ? `, ${failed} failed — ${failures?.[0] ?? "check the source files"}` : "";
     const pairs = paired > 0 ? `, ${paired} paired` : "";
     // Unsupported files were never copied — say so rather than leaving them silently absent.
     const bad = unsupported > 0 ? `, ${unsupported} unsupported` : "";
     setToast(
-      `Imported: added ${added}, skipped ${skipped}${pairs}${bad}${retained}`,
+      `Imported: added ${added}, skipped ${skipped}${pairs}${bad}${retained}${errors}`,
     );
     onComplete?.();
   });

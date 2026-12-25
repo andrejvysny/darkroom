@@ -2598,75 +2598,7 @@ pub async fn dedup_scan_perceptual(
 
 // ---------- Import ----------
 
-/// Metadata to apply to every freshly-imported row (Lightroom "Apply During Import"). All optional.
-#[derive(Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportOptions {
-    /// Star rating 0–5 to stamp on imported images.
-    pub rating: Option<i64>,
-    /// Flag ("pick" | "reject"); "none"/absent leaves it unset.
-    pub flag: Option<String>,
-    /// Keyword names to attach (created on demand).
-    #[serde(default)]
-    pub keywords: Vec<String>,
-    /// Existing collection to add the batch to.
-    pub collection_id: Option<i64>,
-    /// New collection name (created when `collection_id` is absent).
-    pub new_collection: Option<String>,
-}
-
-/// Apply on-import options to the freshly-added rows under one brief lock (reuses the same
-/// core-library batch fns that back the cull / keyword / collection IPC commands), fenced on the
-/// catalog generation the import started on. A catalog replaced underneath the import holds none of
-/// these rows, so a stale epoch is not an error — there is simply nothing to apply.
-fn apply_import_options(
-    st: &AppState,
-    ids: &[i64],
-    opts: &ImportOptions,
-    epoch: core_model::identity::CatalogEpoch,
-) -> Result<(), String> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    // Lock order: publication gate before the catalog lock.
-    match st.publications.with_epoch(epoch, || -> Result<(), String> {
-        let mut db = st.db.lock().map_err(|e| e.to_string())?;
-        if let Some(stars) = opts.rating {
-            core_library::set_rating_many(&mut db.conn, ids, stars).map_err(|e| e.to_string())?;
-        }
-        if let Some(flag) = opts.flag.as_deref() {
-            if flag != "none" && !flag.is_empty() {
-                core_library::set_flag_many(&mut db.conn, ids, flag).map_err(|e| e.to_string())?;
-            }
-        }
-        for kw in &opts.keywords {
-            let kw = kw.trim();
-            if !kw.is_empty() {
-                core_library::add_keyword_to_images(&db.conn, ids, kw)
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-        let collection_id = match (opts.collection_id, opts.new_collection.as_deref()) {
-            (Some(id), _) => Some(id),
-            (None, Some(name)) if !name.trim().is_empty() => Some(
-                core_library::create_collection(&db.conn, name.trim(), false, None)
-                    .map_err(|e| e.to_string())?,
-            ),
-            _ => None,
-        };
-        if let Some(cid) = collection_id {
-            core_library::add_images_to_collection(&db.conn, cid, ids)
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }) {
-        Ok(applied) => applied,
-        Err(core_runtime::publication::Stale) => {
-            tracing::warn!("catalog replaced during import; options skipped");
-            Ok(())
-        }
-    }
-}
+pub use core_import::ImportOptions;
 
 /// Fast import listing: enumerate the RAW files under `source` from filesystem metadata only — NO
 /// catalog access, hashing, decode, or thumbnail work — so a full card lists in milliseconds. Every
@@ -2821,14 +2753,12 @@ pub async fn import_commit(
             // returns (success or error), which runs one deferred watcher sync if one was suppressed.
             let _import_guard = crate::watch::ImportGuard::new(app2.clone());
             let progress_app = app2.clone();
-            // Buffer freshly-imported rows (flush with progress for live grid append) and collect their
-            // ids for the on-import options pass (single-threaded blocking import → RefCell is enough).
+            // Buffer freshly-imported rows (flush with progress for live grid append).
             let pending = std::cell::RefCell::new(Vec::<core_library::ImageRow>::new());
-            let added_ids = std::cell::RefCell::new(Vec::<i64>::new());
             // Cooperative cancellation (job cancel / app shutdown) plus the catalog generation the
             // run started on, which every catalog commit below is fenced on.
             let control = crate::import_control::HostImportControl::new(&st, ctx);
-            let stats = core_import::import_files(
+            let stats = core_import::import_files_with_options(
                 &st.db,
                 &st.thumbs,
                 Path::new(&source),
@@ -2837,9 +2767,9 @@ pub async fn import_commit(
                 Path::new(&dest),
                 pairing,
                 None,
+                &options,
                 |done, total, added| {
                     if let Some(row) = added {
-                        added_ids.borrow_mut().push(row.id);
                         pending.borrow_mut().push(row.clone());
                     }
                     // Flush on completion, a full batch, or every 4th file (keeps the counter live even
@@ -2857,7 +2787,6 @@ pub async fn import_commit(
             )
             .map_err(|e| e.to_string())?;
 
-            apply_import_options(&st, &added_ids.into_inner(), &options, control.epoch())?;
             enforce_thumb_cap(&st);
             // Always report the run: an interrupted one still has committed rows the grid must show.
             let _ = app2.emit("import:done", &stats);
