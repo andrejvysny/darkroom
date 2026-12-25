@@ -348,12 +348,16 @@ fn a_failed_save_cancels_shutdown_and_editing_continues() {
         .as_ref()
         .unwrap()
         .to_string()
-        .contains("Darkroom stayed open"));
+        .contains("Keep Darkroom open"));
     assert!(snap.editor.document.dirty, "nothing was lost");
 
     rig.control.fail_saves.store(false, Ordering::SeqCst);
     rig.edit(EditIntent::SetExposure(2.0)).unwrap(); // editing still works
-    assert!(rig.snap().error.is_none());
+    assert_eq!(
+        rig.snap().error,
+        snap.error,
+        "a new edit is not proof of persistence"
+    );
 
     rig.wf.dispatch(Command::RequestShutdown).unwrap(); // retries the barrier
     rig.wf.wait_idle().unwrap();
