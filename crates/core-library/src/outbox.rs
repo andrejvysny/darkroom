@@ -22,6 +22,8 @@ pub struct OutboxItem {
     pub image_id: i64,
     /// The `edits.revision` whose params the host must write.
     pub edit_revision: i64,
+    /// Metadata changes can supersede an intent without changing the edit revision.
+    pub enqueued_at: i64,
     /// Hex of the image's `content_hash` when the intent was queued — the source identity.
     pub content_hash_hex: String,
     /// The image's path when the intent was queued.
@@ -33,6 +35,18 @@ pub struct OutboxItem {
     /// Unix milliseconds before which the host must not attempt this intent again (0 = due now).
     /// Durable, so pacing survives wake-ups and restarts.
     pub next_attempt_at: i64,
+}
+
+impl OutboxItem {
+    /// Called under the catalog guard before applying backoff or an acknowledgement.
+    pub fn superseded_metadata(&self, conn: &Connection) -> Result<bool, LibError> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sidecar_outbox
+             WHERE image_id=?1 AND edit_revision=?2 AND enqueued_at<>?3)",
+            params![self.image_id, self.edit_revision, self.enqueued_at],
+            |r| r.get(0),
+        )?)
+    }
 }
 
 /// `(next_attempt_at, enqueued_at, image_id)` — the total order [`pending_outbox`] pages by.
@@ -67,14 +81,31 @@ pub enum OutboxCompletion {
 // Develop save always supersedes the pending metadata write.
 const METADATA_ONLY: i64 = -1;
 
-/// Persist an import's rating/flag/keyword changes inside its row transaction.
+/// Apply an interactive change and queue the corresponding mirrors atomically.
+/// Keep hydration and indexing separate: reading a sidecar must not rewrite it.
+pub fn change_metadata<T>(
+    conn: &Connection,
+    images: &[i64],
+    change: impl FnOnce(&Connection) -> Result<T, LibError>,
+) -> Result<T, LibError> {
+    let tx = conn.unchecked_transaction()?;
+    let result = change(&tx)?;
+    for &id in images {
+        queue_metadata(&tx, id)?;
+    }
+    tx.commit()?;
+    Ok(result)
+}
+
+/// Persist a rating/flag/keyword change inside its row transaction.
 pub fn queue_metadata(conn: &Connection, id: i64) -> Result<(), LibError> {
     conn.execute(
         "INSERT INTO sidecar_outbox (image_id, edit_revision, content_hash, path, enqueued_at)
          SELECT i.id, COALESCE(e.revision,?2), i.content_hash, i.path, ?3
            FROM images i LEFT JOIN edits e ON i.id=e.image_id WHERE i.id=?1
          ON CONFLICT(image_id) DO UPDATE SET edit_revision=excluded.edit_revision,
-           content_hash=excluded.content_hash,path=excluded.path,enqueued_at=excluded.enqueued_at,
+           content_hash=excluded.content_hash,path=excluded.path,
+           enqueued_at=MAX(sidecar_outbox.enqueued_at+1,excluded.enqueued_at),
            attempts=0,last_error=NULL,next_attempt_at=0",
         params![id, METADATA_ONLY, crate::index::now_epoch()],
     )?;
@@ -130,6 +161,7 @@ pub fn pending_outbox_keyed(
             let item = OutboxItem {
                 image_id: r.get(0)?,
                 edit_revision: r.get(1)?,
+                enqueued_at: r.get(7)?,
                 // Stored as the 32 raw BLAKE3 bytes; the queue hands out the hex form every other
                 // sidecar/cache key uses.
                 content_hash_hex: hex_or_raw(&r.get::<_, Vec<u8>>(2)?),
@@ -138,7 +170,7 @@ pub fn pending_outbox_keyed(
                 last_error: r.get(5)?,
                 next_attempt_at: r.get(6)?,
             };
-            let cursor = (item.next_attempt_at, r.get::<_, i64>(7)?, item.image_id);
+            let cursor = (item.next_attempt_at, item.enqueued_at, item.image_id);
             Ok((item, cursor))
         },
     )?;
@@ -169,6 +201,11 @@ pub fn next_outbox_due(conn: &Connection) -> Result<Option<i64>, LibError> {
 /// write.
 pub fn complete_outbox(conn: &Connection, item: &OutboxItem) -> Result<OutboxCompletion, LibError> {
     let tx = conn.unchecked_transaction()?;
+    // A rating or keyword may have changed after publication and before
+    // acknowledgement, even for an image with no Develop edit.
+    if item.superseded_metadata(&tx)? {
+        return Ok(OutboxCompletion::Superseded);
+    }
     // One read of the current state decides everything; the guards below compare against it rather
     // than trusting `item`, which is a snapshot of how things looked when the write started.
     let current = tx
@@ -336,6 +373,7 @@ pub fn mirrored_revision(conn: &Connection, image_id: i64) -> Result<Option<(i64
 /// on disk, and the failure of the outbox intent for THIS revision (if any).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirrorState {
+    pub pending: bool,
     pub revision: i64,
     pub mirrored_revision: i64,
     /// `last_error` of the queued intent for exactly `revision`; `None` before any failed attempt.
@@ -346,7 +384,7 @@ pub struct MirrorState {
 pub fn mirror_state(conn: &Connection, image_id: i64) -> Result<Option<MirrorState>, LibError> {
     Ok(conn
         .query_row(
-            "SELECT e.revision, e.mirrored_revision, o.last_error
+            "SELECT e.revision, e.mirrored_revision, o.last_error, o.image_id IS NOT NULL
                FROM edits e
           LEFT JOIN sidecar_outbox o
                  ON o.image_id = e.image_id AND o.edit_revision = e.revision
@@ -354,6 +392,7 @@ pub fn mirror_state(conn: &Connection, image_id: i64) -> Result<Option<MirrorSta
             named_params! { ":image_id": image_id },
             |r| {
                 Ok(MirrorState {
+                    pending: r.get(3)?,
                     revision: r.get(0)?,
                     mirrored_revision: r.get(1)?,
                     last_error: r.get(2)?,

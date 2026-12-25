@@ -623,3 +623,77 @@ fn a_superseding_save_resets_the_inherited_backoff() {
     );
     assert_eq!(item.last_error, None);
 }
+
+#[test]
+fn metadata_only_changes_survive_restart_and_old_ack_cannot_consume_the_new_intent() {
+    let dir = Scratch::new("metadata");
+    let path = dir.0.join("catalog.db");
+    let db = Db::open(&path).unwrap();
+    let id = insert_image(&db.conn, &[7; 32], "photo.cr3");
+    let metadata = |stars| {
+        core_library::outbox::change_metadata(&db.conn, &[id], |c| {
+            core_library::set_rating(c, id, stars)
+        })
+    };
+    metadata(2).unwrap();
+    let first = pending_outbox(&db.conn, i64::MAX, None, 1)
+        .unwrap()
+        .remove(0);
+    metadata(4).unwrap();
+    assert_eq!(
+        complete_outbox(&db.conn, &first).unwrap(),
+        OutboxCompletion::Superseded
+    );
+    drop(db);
+    let db = Db::open(&path).unwrap();
+    let latest = pending_outbox(&db.conn, i64::MAX, None, 1)
+        .unwrap()
+        .remove(0);
+    assert_eq!(first.edit_revision, latest.edit_revision);
+    assert!(latest.enqueued_at > first.enqueued_at);
+    assert_eq!(
+        core_library::image_by_id(&db.conn, id)
+            .unwrap()
+            .unwrap()
+            .stars,
+        4
+    );
+    assert_eq!(
+        complete_outbox(&db.conn, &latest).unwrap(),
+        OutboxCompletion::Completed
+    );
+    assert!(pending_outbox(&db.conn, i64::MAX, None, 1)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn metadata_and_outbox_share_the_transaction_even_for_a_batch_or_keyword_delete() {
+    let mut db = Db::open_in_memory().unwrap();
+    let a = insert_image(&db.conn, &[1; 32], "a.cr3");
+    let b = insert_image(&db.conn, &[2; 32], "b.cr3");
+    let kw = core_library::add_keyword_to_images(&db.conn, &[a, b], "trip").unwrap();
+    db.conn.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON sidecar_outbox WHEN NEW.image_id=2 BEGIN SELECT RAISE(ABORT,'disk full'); END;").unwrap();
+    assert!(core_library::set_rating_many(&mut db.conn, &[a, b], 5).is_err());
+    assert!(core_library::delete_keyword(&db.conn, kw.id).is_err());
+    assert_eq!(
+        core_library::image_by_id(&db.conn, a)
+            .unwrap()
+            .unwrap()
+            .stars,
+        0
+    );
+    assert_eq!(
+        core_library::keywords_for_image(&db.conn, b).unwrap().len(),
+        1
+    );
+    assert!(pending_outbox(&db.conn, i64::MAX, None, 5)
+        .unwrap()
+        .is_empty());
+    db.conn.execute_batch("DROP TRIGGER refuse;").unwrap();
+    core_library::delete_keyword(&db.conn, kw.id).unwrap();
+    assert_eq!(
+        pending_outbox(&db.conn, i64::MAX, None, 5).unwrap().len(),
+        2
+    );
+}

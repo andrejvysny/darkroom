@@ -1821,7 +1821,10 @@ pub async fn cull_set_rating(
             let st = app.state::<AppState>();
             let _publication = st.publications.mutation_guard();
             let db = st.db.lock().map_err(|e| e.to_string())?;
-            core_library::set_rating(&db.conn, image_id, stars).map_err(|e| e.to_string())?;
+            core_library::outbox::change_metadata(&db.conn, &[image_id], |conn| {
+                core_library::set_rating(conn, image_id, stars)
+            })
+            .map_err(|e| e.to_string())?;
             sync_sidecar(st.inner(), image_id);
             let mut event = core_library::Event {
                 event_type: "culling.rate".into(),
@@ -1860,7 +1863,10 @@ pub async fn cull_set_flag(
             let st = app.state::<AppState>();
             let _publication = st.publications.mutation_guard();
             let db = st.db.lock().map_err(|e| e.to_string())?;
-            core_library::set_flag(&db.conn, image_id, &flag).map_err(|e| e.to_string())?;
+            core_library::outbox::change_metadata(&db.conn, &[image_id], |conn| {
+                core_library::set_flag(conn, image_id, &flag)
+            })
+            .map_err(|e| e.to_string())?;
             sync_sidecar(st.inner(), image_id);
             let mut event = core_library::Event {
                 event_type: flag_event_type(&flag).into(),
@@ -1899,8 +1905,10 @@ pub async fn cull_set_label(
             let st = app.state::<AppState>();
             let _publication = st.publications.mutation_guard();
             let db = st.db.lock().map_err(|e| e.to_string())?;
-            core_library::set_label(&db.conn, image_id, label.as_deref())
-                .map_err(|e| e.to_string())?;
+            core_library::outbox::change_metadata(&db.conn, &[image_id], |conn| {
+                core_library::set_label(conn, image_id, label.as_deref())
+            })
+            .map_err(|e| e.to_string())?;
             sync_sidecar(st.inner(), image_id);
             let mut event = core_library::Event {
                 event_type: "culling.label".into(),
@@ -2142,8 +2150,10 @@ pub async fn keyword_add_to_image(
             let st = app.state::<AppState>();
             let _publication = st.publications.mutation_guard();
             let db = st.db.lock().map_err(|e| e.to_string())?;
-            let row = core_library::add_keyword_to_image(&db.conn, image_id, &name)
-                .map_err(|e| e.to_string())?;
+            let row = core_library::outbox::change_metadata(&db.conn, &[image_id], |conn| {
+                core_library::add_keyword_to_image(conn, image_id, &name)
+            })
+            .map_err(|e| e.to_string())?;
             sync_sidecar(st.inner(), image_id);
             Ok(row)
         },
@@ -2167,8 +2177,10 @@ pub async fn keyword_add_to_images(
             let st = app.state::<AppState>();
             let _publication = st.publications.mutation_guard();
             let db = st.db.lock().map_err(|e| e.to_string())?;
-            let row = core_library::add_keyword_to_images(&db.conn, &image_ids, &name)
-                .map_err(|e| e.to_string())?;
+            let row = core_library::outbox::change_metadata(&db.conn, &image_ids, |conn| {
+                core_library::add_keyword_to_images(conn, &image_ids, &name)
+            })
+            .map_err(|e| e.to_string())?;
             sync_sidecars(st.inner(), &image_ids);
             Ok(row)
         },
@@ -2192,8 +2204,10 @@ pub async fn keyword_remove_from_image(
             let st = app.state::<AppState>();
             let _publication = st.publications.mutation_guard();
             let db = st.db.lock().map_err(|e| e.to_string())?;
-            core_library::remove_keyword_from_image(&db.conn, image_id, keyword_id)
-                .map_err(|e| e.to_string())?;
+            core_library::outbox::change_metadata(&db.conn, &[image_id], |conn| {
+                core_library::remove_keyword_from_image(conn, image_id, keyword_id)
+            })
+            .map_err(|e| e.to_string())?;
             sync_sidecar(st.inner(), image_id);
             Ok(())
         },

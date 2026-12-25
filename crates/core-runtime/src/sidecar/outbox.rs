@@ -177,15 +177,28 @@ fn attempt(
 ) -> Result<(), String> {
     let id = item.image_id;
     let rev = item.edit_revision;
-    match write_one(gate, db, id, write, &|| {})? {
+    let outcome = write_one(gate, db, id, write, &|| {})?;
+    if matches!(outcome, SidecarOutcome::Written) {
+        after_write();
+    }
+    let catalog = db.lock().map_err(|_| "catalog lock poisoned")?;
+    // A newer metadata change may share the same Develop revision. Never
+    // charge a stale failure to it. complete_outbox guards success itself.
+    if !matches!(outcome, SidecarOutcome::Written)
+        && item
+            .superseded_metadata(&catalog.conn)
+            .map_err(|e| safe_write_error(&e.to_string()))?
+    {
+        report.kept += 1;
+        return Ok(());
+    }
+    match outcome {
         SidecarOutcome::Written => {
-            after_write();
             // Any answer but `Completed` is still progress: `Superseded` leaves the newer intent
             // queued (its own write proves itself), `Requeued` retries the relinked row against its
             // current identity, `SourceChanged` keeps the intent for a row that is not present right
             // now, and `Gone` cascaded a row that can never be satisfied. Only the write we actually
             // made is claimed.
-            let catalog = db.lock().map_err(|_| "catalog lock poisoned")?;
             let outcome = complete_outbox(&catalog.conn, item)
                 .map_err(|e| safe_write_error(&e.to_string()))?;
             match outcome {
@@ -234,7 +247,6 @@ fn attempt(
         // never delete it, never charge an attempt, and park it so it cannot be re-selected before
         // the cap elapses. A relink / remount resets the schedule and brings it back at once.
         SidecarOutcome::Unavailable => {
-            let catalog = db.lock().map_err(|_| "catalog lock poisoned")?;
             defer_outbox(
                 &catalog.conn,
                 id,
@@ -249,7 +261,6 @@ fn attempt(
         // charged — this is not a failed write, and charging one for someone else's mutation would
         // age a healthy intent out of the backoff that is meant for a broken volume.
         SidecarOutcome::Retry => {
-            let catalog = db.lock().map_err(|_| "catalog lock poisoned")?;
             defer_outbox(
                 &catalog.conn,
                 id,
@@ -264,7 +275,6 @@ fn attempt(
         SidecarOutcome::Failed(error) => {
             let masked = safe_write_error(&error);
             tracing::warn!(image_id = id, error = %masked, "outbox sidecar write failed; keeping the intent");
-            let catalog = db.lock().map_err(|_| "catalog lock poisoned")?;
             fail_outbox(
                 &catalog.conn,
                 id,
