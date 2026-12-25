@@ -5,6 +5,7 @@
 
 pub mod backup;
 pub mod error;
+mod owner;
 
 pub use error::DbError;
 // Re-export so downstream crates link the exact same rusqlite (avoids libsqlite3-sys conflicts).
@@ -59,14 +60,20 @@ static MIGRATIONS: LazyLock<Migrations<'static>> =
 /// Owns a single SQLite connection to the catalog.
 pub struct Db {
     pub conn: Connection,
+    // Dropped after the connection, including when a worker holds the last Arc.
+    _owner: Option<std::fs::File>,
 }
 
 impl Db {
     /// Open (or create) the catalog at `path`, apply connection pragmas, and migrate to latest.
     pub fn open(path: &Path) -> Result<Self, DbError> {
-        let mut conn = Self::connect(path)?;
+        let (path, owner) = owner::acquire(path)?;
+        let mut conn = Self::connect(&path)?;
         MIGRATIONS.to_latest(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            _owner: Some(owner),
+        })
     }
 
     /// [`Db::open`], except that upgrading an EXISTING catalog first takes a safety snapshot of it
@@ -83,7 +90,8 @@ impl Db {
         path: &Path,
         backups_dir: &Path,
     ) -> Result<(Self, Option<PathBuf>), DbError> {
-        let mut conn = Self::connect(path)?;
+        let (path, owner) = owner::acquire(path)?;
+        let mut conn = Self::connect(&path)?;
         // `connect` already refused a version beyond ours, so anything below it that is not 0 is a
         // real catalog awaiting migration. A freshly created file reports 0 and is skipped.
         let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -97,7 +105,13 @@ impl Db {
             None
         };
         MIGRATIONS.to_latest(&mut conn)?;
-        Ok((Self { conn }, snapshot))
+        Ok((
+            Self {
+                conn,
+                _owner: Some(owner),
+            },
+            snapshot,
+        ))
     }
 
     /// Open `path`, apply the connection pragmas, and run the integrity + downgrade gates — WITHOUT
@@ -169,7 +183,7 @@ impl Db {
         let mut conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         MIGRATIONS.to_latest(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self { conn, _owner: None })
     }
 }
 

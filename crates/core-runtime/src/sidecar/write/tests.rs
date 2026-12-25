@@ -27,7 +27,8 @@ impl Fix {
 
     /// Re-open the same catalog file as a fresh handle: the app restart case, where nothing
     /// in-memory (queue, gate, worker) survives but the catalog and the disk do.
-    pub(crate) fn reopened(&self) -> Self {
+    pub(crate) fn reopened(self) -> Self {
+        drop(self.db);
         Self {
             dir: self.dir.clone(),
             gate: PublicationGate::default(),

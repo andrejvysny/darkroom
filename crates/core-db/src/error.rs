@@ -2,6 +2,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum DbError {
+    #[error("Catalog {} is in use. Close the other Darkroom window or process and retry.", .0.display())]
+    InUse(std::path::PathBuf),
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("migration: {0}")]
