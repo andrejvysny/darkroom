@@ -7,7 +7,10 @@ fn job(count: i64) -> ExportJob {
         items: (1..=count)
             .map(|id| ExportItem {
                 image: ImageId(id),
-                expected: None,
+                expected: Some(core_runtime::publication::SourceKey {
+                    path: format!("/src/{id}.CR3"),
+                    hash: format!("{id:064x}"),
+                }),
                 frozen: None,
                 file_name: format!("{id}.jpg"),
             })
@@ -56,15 +59,24 @@ fn photos_run_sequentially_in_order_with_progress() {
             total: 3
         }
     );
-    assert_eq!(
-        last,
-        ExportEvent::Finished {
-            done: 3,
-            failed: 0,
-            first_error: None,
-            dir: PathBuf::from("/out")
-        }
-    );
+    let ExportEvent::Finished {
+        done,
+        failed,
+        report,
+        dir,
+    } = last
+    else {
+        panic!("missing report")
+    };
+    assert_eq!(dir, PathBuf::from("/out"));
+    assert_eq!((done, failed), (3, 0));
+    assert_eq!(report.len(), 3);
+    for (i, row) in report.iter().enumerate() {
+        assert_eq!(row.image, ImageId(i as i64 + 1));
+        assert_eq!(row.intended, dir.join(format!("{}.jpg", i + 1)));
+        assert_eq!(row.status, ExportStatus::Written(row.intended.clone()));
+        assert!(!row.retryable());
+    }
 }
 
 #[test]
@@ -77,15 +89,22 @@ fn a_failing_photo_is_counted_and_the_batch_continues() {
     let worker = ExportWorker::start(body, Arc::new(|| {})).unwrap();
     worker.start_job(job(4)).unwrap();
     let (_, last) = finished(&worker);
-    assert_eq!(
-        last,
-        ExportEvent::Finished {
-            done: 2,
-            failed: 2,
-            first_error: Some("boom".into()),
-            dir: PathBuf::from("/out")
-        }
-    );
+    let ExportEvent::Finished {
+        done,
+        failed,
+        report,
+        dir,
+    } = last
+    else {
+        panic!("missing report")
+    };
+    assert_eq!(dir, PathBuf::from("/out"));
+    assert_eq!((done, failed), (2, 2));
+    assert_eq!(report.len(), 4);
+    assert_eq!(report[1].status, ExportStatus::Failed("boom".into()));
+    assert!(matches!(&report[2].status,ExportStatus::Failed(message) if message.contains("kaput")));
+    assert!(report[1].retryable() && report[2].retryable());
+    assert!(!report[0].retryable() && !report[3].retryable());
 }
 
 #[test]
@@ -114,15 +133,21 @@ fn cancel_lets_the_current_photo_finish_and_skips_the_rest() {
     release.store(true, Ordering::SeqCst);
     let (_, last) = finished(&worker);
     assert_eq!(*ran.lock().unwrap(), [1]);
-    assert_eq!(
-        last,
-        ExportEvent::Finished {
-            done: 1,
-            failed: 0,
-            first_error: None,
-            dir: PathBuf::from("/out")
-        }
-    );
+    let ExportEvent::Finished {
+        done,
+        failed,
+        report,
+        dir,
+    } = last
+    else {
+        panic!("missing report")
+    };
+    assert_eq!(dir, PathBuf::from("/out"));
+    assert_eq!((done, failed), (1, 0));
+    assert_eq!(report.len(), 5);
+    assert!(report[1..]
+        .iter()
+        .all(|r| r.status == ExportStatus::NotStarted && r.retryable()));
 }
 
 #[test]
@@ -197,4 +222,41 @@ fn cancel_is_latched_before_dequeue_and_does_not_leak_into_the_next_batch() {
     worker.shutdown().unwrap();
     assert_eq!(outcomes, [0, 0, 1]);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn cancelled_render_is_distinct_from_unstarted_and_retains_all_failures() {
+    let body: Arc<ExportBody> = Arc::new(|_, item, _| match item.image.0 {
+        1 => Ok(Outcome::Written),
+        2 => Err("destination already exists".into()),
+        3 => Err("source changed".into()),
+        4 => Err("invalid edit".into()),
+        5 => Err("decode failed".into()),
+        6 => Err("no space".into()),
+        7 => Err("permission denied".into()),
+        8 => Ok(Outcome::Cancelled),
+        _ => panic!("rendered after cancellation"),
+    });
+    let worker = ExportWorker::start(body, Arc::new(|| {})).unwrap();
+    worker.start_job(job(9)).unwrap();
+    let (_, last) = finished(&worker);
+    let ExportEvent::Finished {
+        done,
+        failed,
+        report,
+        ..
+    } = last
+    else {
+        panic!("missing report")
+    };
+    assert_eq!((done, failed, report.len()), (1, 6, 9));
+    assert!(report[1..7]
+        .iter()
+        .all(|r| matches!(r.status, ExportStatus::Failed(_))));
+    assert_eq!(report[7].status, ExportStatus::Cancelled);
+    assert_eq!(report[8].status, ExportStatus::NotStarted);
+    assert_eq!(
+        report.iter().map(|r| r.image.0).collect::<Vec<_>>(),
+        (1..=9).collect::<Vec<_>>()
+    );
 }

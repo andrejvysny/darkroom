@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 
-use core_app::export::ExportFormat;
+use core_app::export::{ExportFormat, ExportResult, ExportStatus};
 use core_model::identity::ImageId;
 use core_model::DevelopParams;
 
@@ -67,7 +67,7 @@ pub enum ExportEvent {
     Finished {
         done: usize,
         failed: usize,
-        first_error: Option<String>,
+        report: Vec<ExportResult>,
         dir: PathBuf,
     },
 }
@@ -176,8 +176,18 @@ fn run_job(
 ) {
     let total = job.items.len();
     let (mut done, mut failed) = (0, 0);
-    let mut first_error = None;
-    for item in &job.items {
+    let mut report: Vec<_> = job
+        .items
+        .iter()
+        .map(|item| ExportResult {
+            image: item.image,
+            source: item.expected.as_ref().map(|k| k.path.clone()),
+            intended: job.dir.join(&item.file_name),
+            format: job.format,
+            status: ExportStatus::NotStarted,
+        })
+        .collect();
+    for (item, result) in job.items.iter().zip(&mut report) {
         if cancel.load(Ordering::SeqCst) {
             break;
         }
@@ -190,11 +200,17 @@ fn run_job(
                     ))
                 });
         match outcome {
-            Ok(Outcome::Written) => done += 1,
-            Ok(Outcome::Cancelled) => break,
+            Ok(Outcome::Written) => {
+                done += 1;
+                result.status = ExportStatus::Written(result.intended.clone());
+            }
+            Ok(Outcome::Cancelled) => {
+                result.status = ExportStatus::Cancelled;
+                break;
+            }
             Err(error) => {
                 failed += 1;
-                first_error.get_or_insert(error);
+                result.status = ExportStatus::Failed(error);
             }
         }
         if tx
@@ -212,7 +228,7 @@ fn run_job(
     let _ = tx.send(ExportEvent::Finished {
         done,
         failed,
-        first_error,
+        report,
         dir: job.dir.clone(),
     });
     wake();

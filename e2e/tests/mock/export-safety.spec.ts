@@ -58,3 +58,41 @@ test("an unreadable edit refuses export before pixels are requested", async ({ p
   expect(result.toast).toContain(result.name);
   expect(result.toast).toContain("Unreadable edit");
 });
+
+test("the session report survives close and lets only the failed target retry", async ({ page }) => {
+  await page.goto("/");
+  await page.waitForSelector("[data-testid=thumb-cell]");
+  const report = await page.evaluate(async () => {
+    const modulePath = "/src/lib/export.ts";
+    const storePath = "/src/store/app.ts";
+    const { runExportBatch } = await import(modulePath);
+    const { useAppStore } = await import(storePath);
+    const targets = ["a.CR3", "b.CR3", "c.CR3"].map((filename, i) => ({
+      id: i + 1, filename, path: `/src/${filename}`, contentHash: "fixture", captureDate: null, importedAt: 0,
+    }));
+    window.__darkroomExistingExport = "/out/b.jpg";
+    const report = await runExportBatch(targets, {
+      dir: "/out", template: "{original}", format: "jpeg", quality: 92,
+    });
+    useAppStore.getState().setExportTargets(targets);
+    return report;
+  });
+  expect(report.map((x: { actual: string | null }) => x.actual)).toEqual(["/out/a.jpg", null, "/out/c.jpg"]);
+  await expect(page.getByText("Last export results (3)")).toBeVisible();
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.evaluate(async () => {
+    const path = "/src/store/app.ts";
+    const { useAppStore } = await import(path);
+    const state = useAppStore.getState();
+    state.setExportTargets(state.exportReport.map((r: { target: unknown }) => r.target));
+  });
+  const button = page.getByRole("button", { name: "Review retry with current edits" });
+  await expect(button).toHaveCount(1);
+  await button.click();
+  const names = await page.evaluate(async () => {
+    const path = "/src/store/app.ts";
+    const { useAppStore } = await import(path);
+    return useAppStore.getState().exportTargets.map((t: { filename: string }) => t.filename);
+  });
+  expect(names).toEqual(["b.CR3"]);
+});

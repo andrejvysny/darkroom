@@ -92,6 +92,30 @@ pub fn plan_names(targets: &[ExportTarget], template: &str, format: ExportFormat
         .collect()
 }
 
+/// Exactly one entry per request in the original order, including cancellation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportStatus {
+    Written(PathBuf),
+    Failed(String),
+    Cancelled,
+    NotStarted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportResult {
+    pub image: ImageId,
+    pub source: Option<String>,
+    pub intended: PathBuf,
+    pub format: ExportFormat,
+    pub status: ExportStatus,
+}
+
+impl ExportResult {
+    pub fn retryable(&self) -> bool {
+        self.source.is_some() && !matches!(self.status, ExportStatus::Written(_))
+    }
+}
+
 /// Where the export run stands.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ExportPhase {
@@ -111,7 +135,6 @@ pub enum ExportPhase {
     Finished {
         done: usize,
         failed: usize,
-        first_error: Option<String>,
         dir: PathBuf,
     },
 }
@@ -130,6 +153,7 @@ pub struct ExportView {
     /// User presets (the built-ins are [`BUILTIN_PRESETS`]).
     pub presets: Vec<ExportPreset>,
     pub phase: ExportPhase,
+    pub last_report: Vec<ExportResult>,
     /// Why the last Start / preset action was refused.
     pub error: Option<String>,
 }
@@ -145,6 +169,7 @@ impl Default for ExportView {
             quality: DEFAULT_QUALITY,
             presets: Vec::new(),
             phase: ExportPhase::Idle,
+            last_report: Vec::new(),
             error: None,
         }
     }
@@ -181,6 +206,8 @@ pub enum ExportRequest {
     SavePreset(String),
     DeletePreset(String),
     Start,
+    /// Review one incomplete target. Start will snapshot the current edits again.
+    ReviewRetry(usize),
     /// Stop after the photo being rendered; the rest are skipped.
     Cancel,
 }

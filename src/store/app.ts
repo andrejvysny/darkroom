@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import type { ImageRow, PanoGroupRow, SuggestStatus } from "../lib/ipc";
-import type { ExportTarget } from "../lib/export";
+import type { ExportTarget, ExportResult } from "../lib/export";
 import { setPref } from "../lib/settingsBridge";
 
 /** localStorage key backing `showSuggestions` (default ON). */
@@ -74,6 +74,8 @@ interface AppState {
   setGridMode: (m: "grid" | "loupe") => void;
   /** Images queued in the Export modal; null = modal closed. */
   exportTargets: ExportTarget[] | null;
+  exportReport: ExportResult[];
+  setExportReport: (report: ExportResult[]) => void;
   setExportTargets: (t: ExportTarget[] | null) => void;
   /** Image ids (+ originating detect-group, if any) queued for the Panorama merge modal; null =
    *  modal closed. `detectGroupId` rides along here (rather than a separate ambient store field) so
@@ -171,6 +173,8 @@ export const useAppStore = create<AppState>((set) => ({
   gridMode: "grid",
   setGridMode: (m) => set({ gridMode: m }),
   exportTargets: null,
+  exportReport: [],
+  setExportReport: (exportReport) => set({ exportReport }),
   setExportTargets: (t) => set({ exportTargets: t }),
   panoramaSources: null,
   setPanoramaSources: (v) => set({ panoramaSources: v }),

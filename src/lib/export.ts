@@ -14,6 +14,16 @@ export interface ExportTarget {
 
 export type ExportFormat = "jpeg" | "png";
 
+/** Session report. Preserve the source identity when preparing an explicit retry. */
+export interface ExportResult {
+  target: ExportTarget;
+  format: ExportFormat;
+  intended: string;
+  actual: string | null;
+  status: "written" | "failed" | "not started";
+  reason: string | null;
+}
+
 export interface ExportOptions {
   /** Destination folder (absolute). */
   dir: string;
@@ -103,11 +113,12 @@ export function previewName(
 export async function runExportBatch(
   targets: ExportTarget[],
   opts: ExportOptions,
-): Promise<void> {
+  signal?: AbortSignal,
+): Promise<ExportResult[]> {
   const setToast = useAppStore.getState().setToast;
   if (targets.length === 0) {
     setToast("Select photos to export");
-    return;
+    return [];
   }
   const ext = opts.format === "png" ? "png" : "jpg";
   const used = new Set<string>();
@@ -120,31 +131,42 @@ export async function runExportBatch(
     }
     return developGetEdit(t.id, true);
   }));
-  let done = 0;
-  let failed = 0;
-  let firstError = "";
-  for (let i = 0; i < targets.length; i++) {
-    const t = targets[i];
+  const report: ExportResult[] = [];
+  for (const [i, target] of targets.entries()) {
+    const name = previewName(target, opts.template, i + 1);
+    let unique = name;
+    for (let n = 1; used.has(unique.toLowerCase()); n++) unique = `${name}-${n}`;
+    used.add(unique.toLowerCase());
+    const intended = `${opts.dir}/${unique}.${ext}`;
+    const item: ExportResult = {
+      target, format: opts.format, intended, actual: null, status: "not started", reason: null,
+    };
+    report.push(item);
+    if (signal?.aborted) {
+      item.reason = "Batch stopped";
+      continue;
+    }
     try {
-      const name = previewName(t, opts.template, i + 1);
-      let unique = name;
-      for (let n = 1; used.has(unique.toLowerCase()); n++) unique = `${name}-${n}`;
-      used.add(unique.toLowerCase());
-      const dest = `${opts.dir}/${unique}.${ext}`;
       const input = inputs[i];
       if (input.status === "rejected") throw input.reason;
-      await exportImage(t.id, input.value, opts.format, dest, opts.quality, [t.path, t.contentHash]);
-      done += 1;
+      await exportImage(target.id, input.value, opts.format, intended, opts.quality, [target.path, target.contentHash]);
+      item.status = "written";
+      item.actual = intended;
     } catch (error) {
-      failed += 1;
-      if (!firstError) firstError = `${t.filename} — ${String(error)}`;
+      item.status = "failed";
+      item.reason = String(error);
     }
-    setToast(`Exporting ${done + failed} / ${targets.length}…`);
+    setToast(`Exporting ${i + 1} / ${targets.length}…`);
   }
-  const where = opts.dir.split("/").pop();
-  setToast(
-    failed > 0
-      ? `Exported ${done}, ${failed} failed → ${where} — ${firstError}`
-      : `Exported ${done} → ${where}`,
-  );
+  useAppStore.getState().setExportReport(report);
+  const done = report.filter((r) => r.actual !== null).length;
+  const failures = report.filter((r) => r.status === "failed");
+  const skipped = report.length - done - failures.length;
+  const where = opts.dir.split(/[\\/]/).pop();
+  const first = failures[0];
+  const summary = first
+    ? `Exported ${done}, ${failures.length} failed → ${where} — ${first.target.filename} — ${first.reason}`
+    : `Exported ${done} → ${where}`;
+  setToast(skipped ? `${summary} · ${skipped} not started` : summary);
+  return report;
 }

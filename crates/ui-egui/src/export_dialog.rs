@@ -4,8 +4,8 @@
 
 use crate::{theme, widgets, Mode};
 use core_app::export::{
-    plan_names, ExportFormat, ExportPhase, ExportRequest, ExportView, BUILTIN_PRESETS,
-    DEFAULT_TEMPLATE,
+    plan_names, ExportFormat, ExportPhase, ExportRequest, ExportStatus, ExportView,
+    BUILTIN_PRESETS, DEFAULT_TEMPLATE,
 };
 use core_app::state::ApplicationSnapshot;
 use core_model::identity::ImageId;
@@ -101,6 +101,53 @@ fn body(ui: &mut Ui, view: &ExportView, state: &mut ExportUi, requests: &mut Vec
     }
     ui.add_space(8.0);
     status(ui, view);
+    if !view.busy() && !view.last_report.is_empty() {
+        egui::CollapsingHeader::new("Last export results")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.label("Review a failed or skipped photo to retry it with current edits.");
+                egui::ScrollArea::vertical()
+                    .max_height(136.0)
+                    .show(ui, |ui| {
+                        for (i, result) in view.last_report.iter().enumerate() {
+                            ui.push_id(i, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    let name =
+                                        result.source.as_deref().unwrap_or("Unavailable source");
+                                    ui.label(format!("{name} · {:?}", result.format));
+                                    if result.retryable() {
+                                        let retry = ui.small_button("Review retry");
+                                        state.button_rects.push(("export_retry", retry.rect));
+                                        if retry.clicked() {
+                                            requests.push(ExportRequest::ReviewRetry(i));
+                                        }
+                                    }
+                                });
+                                match &result.status {
+                                    ExportStatus::Written(path) => {
+                                        ui.label(format!("Written to {}", path.display()));
+                                    }
+                                    status => {
+                                        let reason = match status {
+                                            ExportStatus::Cancelled => "Cancelled",
+                                            ExportStatus::Failed(error) => error,
+                                            _ => "Not started",
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} — {reason}",
+                                                result.intended.display()
+                                            ))
+                                            .color(theme::REJECT),
+                                        );
+                                    }
+                                }
+                                ui.separator();
+                            });
+                        }
+                    });
+            });
+    }
     ui.separator();
     footer(ui, view, state, requests);
 }
@@ -268,21 +315,13 @@ fn status(ui: &mut Ui, view: &ExportView) {
             failed,
             total,
         } => progress(ui, "Cancelling…".to_owned(), done + failed, *total),
-        ExportPhase::Finished {
-            done,
-            failed,
-            first_error,
-            dir,
-        } => {
+        ExportPhase::Finished { done, failed, dir } => {
             let color = if *failed > 0 {
                 theme::REJECT
             } else {
                 theme::T1
             };
-            ui.label(
-                RichText::new(summary(view, *done, *failed, first_error.as_deref(), dir))
-                    .color(color),
-            );
+            ui.label(RichText::new(summary(view, *done, *failed, dir)).color(color));
         }
     }
 }
@@ -300,14 +339,8 @@ fn progress(ui: &mut Ui, label: String, finished: usize, total: usize) {
     );
 }
 
-/// Legacy result wording: "Exported N → dir" / "Exported N, F failed → dir: firstError".
-fn summary(
-    view: &ExportView,
-    done: usize,
-    failed: usize,
-    first_error: Option<&str>,
-    dir: &std::path::Path,
-) -> String {
+/// Counts stay visible even when the detailed report is collapsed.
+fn summary(view: &ExportView, done: usize, failed: usize, dir: &std::path::Path) -> String {
     let where_to = dir.file_name().map_or_else(
         || dir.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -317,9 +350,6 @@ fn summary(
     } else {
         format!("Exported {done} → {where_to}")
     };
-    if let Some(error) = first_error {
-        text.push_str(&format!(": {error}"));
-    }
     let skipped = view.targets.len().saturating_sub(done + failed);
     if skipped > 0 {
         text.push_str(&format!(" (cancelled, {skipped} not exported)"));
