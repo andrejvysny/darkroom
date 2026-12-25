@@ -38,6 +38,7 @@ pub fn write_atomic_with_policy(dest: &Path, bytes: &[u8], replace: bool) -> Res
 /// existing photograph and any concurrent writer's output.
 pub fn write_new_export(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     write_atomic_with_policy(dest, bytes, false)
+        .map_err(|why| format!("Cannot export to {}. {why}", dest.display()))
 }
 
 /// Refuse `dest` when it is, or resolves to, any catalog source path (another image, a symlink
@@ -45,26 +46,45 @@ pub fn write_new_export(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 pub fn ensure_not_source(dest: &Path, sources: &[String]) -> Result<(), String> {
     // A missing original still owns its catalog path. Resolve its parent so aliases and `..`
     // cannot publish unrelated pixels under a missing row's old content identity.
-    let resolve = |path: &Path| {
-        path.canonicalize().ok().or_else(|| {
-            let parent = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            Some(parent.canonicalize().ok()?.join(path.file_name()?))
-        })
+    let reject = || {
+        format!(
+            "{} belongs to a catalog photo. Choose another filename or folder.",
+            dest.display()
+        )
     };
-    let resolved = resolve(dest);
-    if sources.iter().any(|source| {
-        let source = Path::new(source);
-        source == dest
-            || resolved
+    let parent = |p: &Path| {
+        p.parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()
+    };
+    let name = dest
+        .file_name()
+        .ok_or_else(|| "Missing export filename".to_owned())?;
+    let dir =
+        parent(dest).map_err(|e| format!("Cannot open the folder for {}. {e}", dest.display()))?;
+    // Existing symlinks may point to a differently named source. For new outputs it
+    // suffices to resolve parents of matching basenames, avoiding a stat of every RAW.
+    let existing = dest.canonicalize().ok();
+    for path in sources {
+        let source = Path::new(path);
+        if source == dest
+            || existing
                 .as_ref()
-                .is_some_and(|dest| resolve(source).as_ref() == Some(dest))
-    }) {
-        return Err(
-            "export destination is a catalog source image; choose a different filename".into(),
-        );
+                .is_some_and(|p| source.canonicalize().as_ref().ok() == Some(p))
+        {
+            return Err(reject());
+        }
+        let Some(other) = source.file_name() else {
+            continue;
+        };
+        // Reserve case variants even for offline originals on case-insensitive volumes.
+        if (other == name
+            || other.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase())
+            && parent(source).is_ok_and(|p| p == dir)
+        {
+            return Err(reject());
+        }
     }
     Ok(())
 }
@@ -150,6 +170,61 @@ mod tests {
             .to_string_lossy()
             .into_owned()];
         assert!(ensure_not_source(&alias_dir.join("missing.dng"), &missing).is_err());
+    }
+
+    #[test]
+    fn missing_original_reserves_case_variants_but_not_other_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let sources = vec![dir.path().join("IMG.JPG").to_string_lossy().into_owned()];
+        assert!(ensure_not_source(&dir.path().join("img.jpg"), &sources).is_err());
+        assert!(ensure_not_source(&other.path().join("img.jpg"), &sources).is_ok());
+    }
+
+    #[test]
+    fn competing_exports_publish_exactly_one_complete_file_and_preserve_unowned_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("photo.jpg");
+        let sentinel = dir.path().join("photo.jpg.part");
+        std::fs::write(&sentinel, b"unrelated").unwrap();
+        let start = std::sync::Barrier::new(2);
+        let write = |bytes: &[u8]| {
+            start.wait();
+            write_new_export(&dest, bytes)
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let one = scope.spawn(|| write(b"one"));
+            let two = scope.spawn(|| write(b"two"));
+            (one.join().unwrap(), two.join().unwrap())
+        });
+        assert_ne!(a.is_ok(), b.is_ok());
+        let (winner, loser) = if a.is_ok() { (b"one", b) } else { (b"two", a) };
+        assert_eq!(std::fs::read(&dest).unwrap(), winner);
+        assert!(loser.unwrap_err().contains("photo.jpg"));
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn jpeg_and_png_originals_and_paired_jpegs_survive_export() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["source.jpg", "source.png", "IMG_1234.jpg"] {
+            let dest = dir.path().join(name);
+            let image = image::RgbImage::from_pixel(8, 8, image::Rgb([124u8, 7, 42]));
+            image.save(&dest).unwrap();
+            let original = std::fs::read(&dest).unwrap();
+            let sources = vec![
+                dir.path()
+                    .join("IMG_1234.CR3")
+                    .to_string_lossy()
+                    .into_owned(),
+                dest.to_string_lossy().into_owned(),
+            ];
+            assert!(ensure_not_source(&dest, &sources).is_err());
+            // Even bypassing the precheck cannot overwrite an existing entry.
+            assert!(write_new_export(&dest, b"render").is_err());
+            assert_eq!(std::fs::read(&dest).unwrap(), original);
+        }
     }
 
     #[test]

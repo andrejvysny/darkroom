@@ -129,7 +129,7 @@ export async function runExportBatch(
   const where = opts.dir.split("/").pop();
   setToast(
     failed > 0
-      ? `Exported ${done}, ${failed} failed → ${where}: ${firstError}`
+      ? `Exported ${done}, ${failed} failed → ${where} — ${firstError}`
       : `Exported ${done} → ${where}`,
   );
 }

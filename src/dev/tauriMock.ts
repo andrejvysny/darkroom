@@ -733,7 +733,11 @@ const HANDLERS: Record<string, (p: Record<string, unknown>) => unknown> = {
   develop_regen_thumb: () => Date.now(),
   thumb_prioritize: () => undefined,
   develop_session: () => undefined,
-  export_image: () => undefined,
+  export_image: ({ dest }) => {
+    if (dest === window.__darkroomExistingExport) {
+      throw new Error(`Cannot export to ${dest}. File already exists.`);
+    }
+  },
 
   // Presets + edit history (new)
   presets_list: () => [
@@ -1121,6 +1125,8 @@ declare global {
     __darkroomEmit?: (event: string, payload?: unknown) => void;
     /** Dev-only: make `develop_edit_status` report an unreadable stored edit. */
     __darkroomEditUnreadable?: boolean;
+    /** Test one collision without touching a real destination. */
+    __darkroomExistingExport?: string;
   }
 }
 
