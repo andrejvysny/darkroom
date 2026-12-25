@@ -22,21 +22,9 @@ interface Props {
 }
 
 const MODES: { mode: ImportMode; label: string; desc: string }[] = [
-  {
-    mode: "copy",
-    label: "Copy",
-    desc: "Copy into the library (routed by date); source untouched.",
-  },
-  {
-    mode: "move",
-    label: "Move",
-    desc: "Copy + verify, then Trash the originals.",
-  },
-  {
-    mode: "reference",
-    label: "Reference",
-    desc: "Catalog in place; source folder is watched.",
-  },
+  { mode: "reference", label: "Reference", desc: "Catalog in place and watch the source folder." },
+  { mode: "copy", label: "Copy", desc: "Copy into dated folders and keep originals." },
+  { mode: "move", label: "Move…", desc: "Copy into dated folders, then send eligible originals to Trash." },
 ];
 
 /** The RAW+JPEG choice, shown only when the source actually holds such pairs. */
@@ -129,6 +117,8 @@ export default function ImportDialog({
   // Reference is the default: it is the only mode that cannot touch the source files. Copy
   // silently doubles storage (a card import can be tens of GB) and Move Trashes the originals, so
   // both should be a deliberate choice rather than something a stray click can trigger.
+  const [moveReview, setMoveReview] = useState<string | null>(null);
+  const listRequest = useRef(0);
   const [mode, setMode] = useState<ImportMode>("reference");
   // Pairing defaults to on: it is reversible (a pair can be unlinked at any time), keeps both
   // files, and is what "the camera shot RAW+JPEG" actually means. The choice is only ever shown
@@ -238,17 +228,23 @@ export default function ImportDialog({
 
   /** List a source (fast, metadata-only), select all, then kick off background hash dedup. */
   async function loadList(src: string, rec: boolean) {
+    const request = ++listRequest.current;
+    setMoveReview(null);
+    setMode((previous) => previous === "move" ? "reference" : previous);
+    setSelected(new Set());
+    setFiles([]);
     setListing(true);
     setPreviewPath(null);
     setPreviewUrl(null);
     revokePreview();
     try {
       const list = await importList(src, rec);
+      if (request !== listRequest.current) return;
       setFiles(list);
       setSelected(new Set(list.map((f) => f.path))); // all selected; dedup deselects duplicates
       void runDedup(list);
     } finally {
-      setListing(false);
+      if (request === listRequest.current) setListing(false);
     }
   }
 
@@ -389,8 +385,16 @@ export default function ImportDialog({
       return next;
     });
 
+  const disabled = listing || !source || selected.size === 0 || (mode !== "reference" && !dest);
+  const moveKey = mode === "move" && !disabled
+    ? JSON.stringify([source, dest, [...selected].sort(), pairingOn, rating, flag, keywordsText, collChoice, newCollName])
+    : null;
   function doImport() {
-    if (!source || selected.size === 0) return;
+    if (!source || disabled) return;
+    if (mode === "move" && (!moveKey || moveReview !== moveKey)) {
+      setMoveReview(moveKey);
+      return;
+    }
     const keywords = keywordsText
       .split(",")
       .map((s) => s.trim())
@@ -413,6 +417,25 @@ export default function ImportDialog({
       options,
       pairingOn ? "pair" : "standalone",
       onComplete,
+    );
+  }
+
+  if (moveReview && moveReview === moveKey) {
+    return (
+      <div style={overlay()}>
+        <div role="alertdialog" aria-label="Review move" style={{ ...panel(), width: 460, height: "auto", padding: 22, gap: 16 }}>
+          <strong>Move {selected.size} files?</strong>
+          <div style={{ overflowWrap: "anywhere" }}>Destination  {dest}</div>
+          <div>Verified originals may go to Trash after import. Unsupported storage or incomplete checks keep originals in place.</div>
+          <div style={footer()}>
+            <button autoFocus style={ghostBtn()} onClick={() => { setMoveReview(null); setMode("reference"); }}>
+              Cancel move
+            </button>
+            <span style={{ flex: 1 }} />
+            <button style={primaryBtn(false)} onClick={doImport}>Move and trash originals</button>
+          </div>
+        </div>
+      </div>
     );
   }
 
@@ -574,7 +597,8 @@ export default function ImportDialog({
                   {MODES.map((m) => (
                     <button
                       key={m.mode}
-                      onClick={() => setMode(m.mode)}
+                      onClick={() => { setMoveReview(null); setMode(m.mode); }}
+                      aria-pressed={mode === m.mode}
                       style={modeBtn(mode === m.mode)}
                     >
                       <span style={{ fontWeight: 600, fontSize: 12.5 }}>
@@ -664,7 +688,7 @@ export default function ImportDialog({
 
               {mode === "move" && (
                 <div style={{ fontSize: 11.5, color: "#c1916b" }}>
-                  Originals are sent to Trash after a verified copy.
+                  Originals stay on the source when storage or verification checks fail.
                 </div>
               )}
 
@@ -769,10 +793,10 @@ export default function ImportDialog({
           </button>
           <button
             onClick={doImport}
-            disabled={selected.size === 0}
-            style={primaryBtn(selected.size === 0)}
+            disabled={disabled}
+            style={primaryBtn(disabled)}
           >
-            Import {selected.size} selected
+            {mode === "move" ? "Review move…" : `Import ${selected.size} selected`}
           </button>
         </div>
       </div>

@@ -52,6 +52,7 @@ pub struct ImportUi {
     /// `None` = all kinds.
     pub kind_filter: Option<String>,
     pub mode: ImportMode,
+    pub(super) move_review: Option<ImportPlan>,
     pub pairing: Pairing,
     pub rating: u8,
     pub flag: Option<CullFlag>,
@@ -77,6 +78,7 @@ impl Default for ImportUi {
             skip_duplicates: true,
             kind_filter: None,
             mode: ImportMode::default(),
+            move_review: None,
             pairing: Pairing::default(),
             rating: 0,
             flag: None,
@@ -178,8 +180,16 @@ fn build(view: &ImportView, skip: bool, kind: &Option<String>) -> (Cache, Option
 impl ImportUi {
     /// Reconciles with the host's view: resets the selection on a new `generation`, rebuilds the
     /// derived cache when the list/filter changed, and deselects duplicates while skipping them.
+    pub(super) fn cancel_move(&mut self) {
+        self.move_review = None;
+        if self.mode == ImportMode::Move {
+            self.mode = ImportMode::Reference;
+        }
+    }
+
     pub fn sync(&mut self, view: &ImportView) {
         if self.generation != Some(view.generation) {
+            self.cancel_move();
             self.generation = Some(view.generation);
             self.cache = None;
             self.selected.clear();
