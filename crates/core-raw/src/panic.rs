@@ -139,9 +139,8 @@ mod tests {
 
     #[test]
     fn isolation_is_active_in_test_profile() {
-        assert!(
-            ISOLATION_ACTIVE,
-            "tests run under `panic = \"abort\"` — decoder-panic containment is not being exercised"
-        );
+        const {
+            assert!(ISOLATION_ACTIVE, "Tests require decoder panic containment");
+        }
     }
 }

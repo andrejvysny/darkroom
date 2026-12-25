@@ -3,8 +3,9 @@
 # Used by .github/workflows/ci.yml (macOS job, `gpu` mode) and the release.yml exact-tag gate.
 #
 # Usage:
-#   bash scripts/repo-checks.sh [headless|gpu]
+#   bash scripts/repo-checks.sh [headless|gpu|integrity]
 #
+#   integrity runs the disposable filesystem/catalog regressions only.
 #   headless  default; does not require fixtures or a GPU (skips are allowed, not enforced).
 #   gpu       the designated pixel-validation lane: exports DARKROOM_REQUIRE_FIXTURES=1 and
 #             DARKROOM_REQUIRE_GPU=1 before the workspace test run, so a missing Metal adapter
@@ -15,9 +16,9 @@ set -euo pipefail
 
 mode="${1:-headless}"
 case "$mode" in
-  headless | gpu) ;;
+  headless | gpu | integrity) ;;
   *)
-    echo "usage: $(basename "$0") [headless|gpu]" >&2
+    echo "usage: $(basename "$0") [headless|gpu|integrity]" >&2
     exit 2
     ;;
 esac
@@ -28,6 +29,17 @@ cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 step() {
   printf '\n=== %s ===\n' "$*"
 }
+
+# Every case owns its temporary catalog, photo copies and fake removers.
+# This lane also runs on headless builders without platform UI dependencies.
+step "photographic integrity"
+cargo test --locked -p core-import --test photograph_safety \
+  -p core-library --test delete_rejected \
+  -p core-dedup --test grouping --test resolve \
+  -p core-runtime --test catalog_ops
+if [ "$mode" = "integrity" ]; then
+  exit 0
+fi
 
 step "cargo fmt --all -- --check"
 cargo fmt --all -- --check
