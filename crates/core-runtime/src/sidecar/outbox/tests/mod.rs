@@ -40,7 +40,7 @@ fn drain(
 /// The command's durable half: commit an edit plus its mirror intent.
 fn save(f: &Fix, id: i64) -> i64 {
     let db = f.db.lock().unwrap();
-    save_edit_with_intent(&db.conn, id, 7, PARAMS, core_library::now_epoch()).unwrap()
+    save_edit_with_intent(&db.conn, id, 6, PARAMS, core_library::now_epoch()).unwrap()
 }
 
 fn owed(f: &Fix) -> Vec<core_library::OutboxItem> {
@@ -94,7 +94,7 @@ fn a_saved_edit_is_mirrored_and_the_intent_settles() {
         Some(serde_json::from_str::<serde_json::Value>(PARAMS).unwrap()),
         "the sidecar carries the params the catalog just committed"
     );
-    assert_eq!(sidecar.process_version, Some(7));
+    assert_eq!(sidecar.process_version, Some(6));
     assert!(owed(&f).is_empty(), "the intent is gone once mirrored");
     assert!(no_temp_files(&f), "the staged temp was renamed away");
     assert_eq!(
@@ -359,3 +359,37 @@ fn stop_between_items_leaves_the_rest_queued() {
 /// The timing half of the suite; shares the helpers above via `use super::*;`.
 #[path = "scheduling.rs"]
 mod scheduling;
+
+#[test]
+fn malformed_edit_keeps_last_recovery_copy_and_backs_off_until_repaired() {
+    let f = Fix::new("recover-invalid-edit");
+    let id = f.insert_image(7, "photo.cr3");
+    let clock = FakeClock::new();
+    let first = save(&f, id);
+    assert_eq!(drain(&f, &production_write, &clock).mirrored, 1);
+    let path = f.dir().join("photo.cr3.json");
+    let before = std::fs::read(&path).unwrap();
+    let bad = {
+        let db = f.db.lock().unwrap();
+        core_library::set_rating(&db.conn, id, 4).unwrap();
+        save_edit_with_intent(&db.conn, id, 6, "{broken", core_library::now_epoch()).unwrap()
+    };
+    let failed = drain(&f, &production_write, &clock);
+    assert_eq!(failed.mirrored, 0);
+    assert!(failed.last_error.is_some());
+    assert_eq!(row(&f, id).attempts, 1);
+    assert_eq!(drain(&f, &production_write, &clock).attempted, 0);
+    assert_eq!(
+        mirrored_revision(&f.db.lock().unwrap().conn, id).unwrap(),
+        Some((bad, first))
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let f = f.reopened();
+    let repaired = save(&f, id);
+    assert_eq!(drain(&f, &production_write, &clock).mirrored, 1);
+    assert_eq!(
+        mirrored_revision(&f.db.lock().unwrap().conn, id).unwrap(),
+        Some((repaired, repaired))
+    );
+    assert_eq!(f.sidecar("photo.cr3").unwrap().rating.stars, 4);
+}

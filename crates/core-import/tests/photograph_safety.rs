@@ -1,0 +1,119 @@
+//! Integrity regressions with disposable photographs and in-memory catalogs.
+use core_db::{rusqlite::params, Db};
+use core_library::{edits, sidecar};
+use std::{fs, path::Path};
+
+fn catalog(dir: &Path) -> (Db, i64, String) {
+    let path = dir.join("A.CR3");
+    fs::write(&path, b"original").unwrap();
+    let db = Db::open_in_memory().unwrap();
+    let file = path.to_str().unwrap().to_string();
+    let hash = core_raw::content_hash(b"original");
+    db.conn
+        .execute(
+            "INSERT INTO images(content_hash,file_size,path,original_filename,status,imported_at)
+         VALUES(?1,8,?2,'A.CR3','present',0)",
+            params![&hash[..], file],
+        )
+        .unwrap();
+    let id = db.conn.last_insert_rowid();
+    (db, id, file)
+}
+
+fn reject_foreign_sidecar(wrong_hash: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, id, path) = catalog(dir.path());
+    let hash = core_raw::hex(&core_raw::content_hash(if wrong_hash {
+        b"replaced"
+    } else {
+        b"original"
+    }));
+    let version = if wrong_hash { 1 } else { 999 };
+    let json = format!(
+        r#"{{"schemaVersion":{version},"contentHash":"{hash}","processVersion":6,
+        "develop":{{"exposure":1.5}},"updatedAt":1,"rating":{{"stars":5,"flag":"pick"}},"keywords":["test"]}}"#
+    );
+    fs::write(sidecar::sidecar_path(&path), json).unwrap();
+    let applied = sidecar::hydrate_if_blank(&db.conn, id, &path);
+    let row = core_library::image_by_id(&db.conn, id).unwrap().unwrap();
+    let edit = edits::get_edit(&db.conn, id).unwrap();
+    assert!(
+        row.stars == 0 && edit.is_none(),
+        "foreign metadata applied: {applied:?}, stars={}, edit={edit:?}",
+        row.stars
+    );
+}
+
+#[test]
+fn different_hash_is_rejected() {
+    reject_foreign_sidecar(true)
+}
+#[test]
+fn unknown_sidecar_schema_is_rejected() {
+    reject_foreign_sidecar(false)
+}
+
+#[test]
+fn malformed_catalog_edit_preserves_recoverable_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, id, path) = catalog(dir.path());
+    edits::set_edit(&db.conn, id, 6, r#"{"exposure":1.5}"#, 123).unwrap();
+    sidecar::write_sidecar(&db.conn, id).unwrap();
+    let before = sidecar::read_sidecar(&path).unwrap().develop.unwrap();
+    edits::set_edit(&db.conn, id, 6, "{broken", 124).unwrap();
+    core_library::set_rating(&db.conn, id, 3).unwrap();
+    let _ = sidecar::write_sidecar(&db.conn, id);
+    let after = sidecar::read_sidecar(&path).unwrap().develop;
+    assert_eq!(after, Some(before), "sidecar lost its last good edit");
+}
+
+#[test]
+fn invalid_nested_metadata_or_a_late_keyword_failure_never_partially_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, id, path) = catalog(dir.path());
+    let mut sc = sidecar::gather(&db.conn, id).unwrap().unwrap();
+    // Build the payload through the actual sidecar serializer.
+    edits::set_edit(&db.conn, id, 6, r#"{"exposure":1.5}"#, 123).unwrap();
+    sc.develop = sidecar::gather(&db.conn, id).unwrap().unwrap().develop;
+    db.conn.execute("DELETE FROM edits", []).unwrap();
+    sc.process_version = Some(6);
+    sc.rating.stars = 5;
+    sc.keywords = vec!["one".into(), "two".into()];
+    let unchanged = || {
+        let row = core_library::image_by_id(&db.conn, id).unwrap().unwrap();
+        assert_eq!(row.stars, 0);
+        assert!(edits::get_edit(&db.conn, id).unwrap().is_none());
+        assert!(core_library::keywords::keywords_for_image(&db.conn, id)
+            .unwrap()
+            .is_empty());
+    };
+    for bad in ["hash", "version", "color"] {
+        let mut invalid = sc.clone();
+        match bad {
+            "hash" => invalid.content_hash = "malformed".into(),
+            "version" => invalid.process_version = Some(999),
+            _ => invalid.rating.color_label = Some("unknown".into()),
+        }
+        assert!(sidecar::apply(&db.conn, id, &invalid).is_err());
+        unchanged();
+    }
+    db.conn.execute_batch("CREATE TRIGGER fail_second BEFORE INSERT ON keywords WHEN NEW.name='two' BEGIN SELECT RAISE(ABORT,'forced failure'); END; BEGIN;").unwrap();
+    assert!(sidecar::apply(&db.conn, id, &sc).is_err());
+    unchanged();
+    db.conn
+        .execute_batch("COMMIT; DROP TRIGGER fail_second;")
+        .unwrap();
+    let renamed = dir.path().join("renamed.CR3");
+    fs::rename(path, &renamed).unwrap();
+    db.conn
+        .execute("UPDATE images SET path=?1", [renamed.to_str().unwrap()])
+        .unwrap();
+    sidecar::apply(&db.conn, id, &sc).unwrap();
+    assert_eq!(
+        core_library::image_by_id(&db.conn, id)
+            .unwrap()
+            .unwrap()
+            .stars,
+        5
+    );
+}

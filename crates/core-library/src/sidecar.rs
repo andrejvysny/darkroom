@@ -6,8 +6,8 @@
 //! - Read path: indexing a fresh/blank row (incl. a full rebuild) hydrates its sidecar back into the
 //!   catalog. An explicit "rebuild from sidecars" force-applies every sidecar.
 //!
-//! The develop params are stored as opaque JSON (the `edits.params` blob) — core-library never
-//! interprets them, so no dependency on the pipeline's `DevelopParams` shape.
+//! The develop params are stored as opaque JSON (the `edits.params` blob). The model validates
+//! support before applying or rewriting them. No conversion to a different process version.
 
 use crate::error::LibError;
 use crate::index::now_epoch;
@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 pub const SIDECAR_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SidecarRating {
     pub stars: i64,
     pub flag: String,
@@ -29,7 +29,7 @@ pub struct SidecarRating {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Sidecar {
     pub schema_version: u32,
     /// Hex content hash — lets a moved/renamed RAW be re-matched to its sidecar.
@@ -58,6 +58,75 @@ pub fn sidecar_path(image_path: &str) -> PathBuf {
     PathBuf::from(format!("{image_path}.json"))
 }
 
+/// Keep the original JSON value intact. The model determines whether this build
+/// understands every field before either hydration or a catalog-driven rewrite.
+pub fn validate(sc: &Sidecar, expected_hash: &str) -> Result<(), LibError> {
+    use core_model::document::{EditDocument, ReadStatus};
+    if sc.schema_version != SIDECAR_SCHEMA_VERSION {
+        return Err(LibError::Other(format!(
+            "Unsupported sidecar schema {}. Preserve the file for recovery.",
+            sc.schema_version
+        )));
+    }
+    if sc.content_hash.len() != 64
+        || !sc.content_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        || !sc.content_hash.eq_ignore_ascii_case(expected_hash)
+    {
+        return Err(LibError::Other(
+            "Sidecar identity does not match this photo. Check the original before restoring."
+                .into(),
+        ));
+    }
+    if !(0..=5).contains(&sc.rating.stars)
+        || !matches!(sc.rating.flag.as_str(), "none" | "pick" | "reject")
+        || !matches!(
+            sc.rating.color_label.as_deref(),
+            None | Some("red" | "yellow" | "green" | "blue" | "purple")
+        )
+        || sc
+            .keywords
+            .iter()
+            .any(|name| name.trim().is_empty() || name.contains('\0'))
+    {
+        return Err(LibError::Other(
+            "Invalid sidecar rating, label or keyword".into(),
+        ));
+    }
+    match (&sc.develop, sc.process_version) {
+        (None, None) => Ok(()),
+        (Some(value), Some(version))
+            if EditDocument::read(serde_json::to_string(value)?, version).status()
+                == &ReadStatus::Supported =>
+        {
+            Ok(())
+        }
+        _ => Err(LibError::Other(
+            "Unreadable or unsupported develop edit. Recover it before mirroring.".into(),
+        )),
+    }
+}
+
+/// A missing file is the only case where a new mirror may be created without
+/// checking the old contents. Never replace a foreign or future recovery file.
+pub fn check_destination(path: &Path, expected_hash: &str) -> Result<(), LibError> {
+    if let Some(old) = read_checked(path)? {
+        validate(&old, expected_hash)?;
+    }
+    Ok(())
+}
+
+fn read_checked(path: &Path) -> Result<Option<Sidecar>, LibError> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(meta) if !meta.is_file() => {
+            return Err(LibError::Other("Sidecar must be a regular file".into()))
+        }
+        Ok(_) => {}
+    }
+    Ok(Some(serde_json::from_slice(&std::fs::read(path)?)?))
+}
+
 /// Build the sidecar for one image from the current catalog state.
 fn build_sidecar(conn: &Connection, row: &ImageRow) -> Result<Sidecar, LibError> {
     let edit: Option<(String, i64)> = conn
@@ -69,7 +138,7 @@ fn build_sidecar(conn: &Connection, row: &ImageRow) -> Result<Sidecar, LibError>
         .optional()?;
     let (develop, process_version) = match &edit {
         Some((json, pv)) => (
-            serde_json::from_str::<serde_json::Value>(json).ok(),
+            Some(serde_json::from_str::<serde_json::Value>(json)?),
             Some(*pv),
         ),
         None => (None, None),
@@ -78,7 +147,7 @@ fn build_sidecar(conn: &Connection, row: &ImageRow) -> Result<Sidecar, LibError>
         .into_iter()
         .map(|k| k.name)
         .collect();
-    Ok(Sidecar {
+    let sidecar = Sidecar {
         schema_version: SIDECAR_SCHEMA_VERSION,
         content_hash: row.content_hash.clone(),
         develop,
@@ -90,7 +159,9 @@ fn build_sidecar(conn: &Connection, row: &ImageRow) -> Result<Sidecar, LibError>
         },
         keywords,
         updated_at: now_epoch(),
-    })
+    };
+    validate(&sidecar, &row.content_hash)?;
+    Ok(sidecar)
 }
 
 /// Build the sidecar struct for `image_id` from the catalog (`None` if the row is gone). For tests.
@@ -157,12 +228,17 @@ pub fn write_staged(w: &SidecarWrite) -> Result<(), LibError> {
 }
 
 fn write_to_path(path: &Path, sc: &Sidecar) -> Result<(), LibError> {
-    let json = serde_json::to_vec_pretty(sc)?;
-    // Atomic: write a temp sibling then rename, so a crash never leaves a half-written sidecar.
-    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    std::fs::write(&tmp, &json)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let staged = SidecarWrite {
+        path: staging_path(path),
+        sidecar: sc.clone(),
+    };
+    write_staged(&staged)?;
+    let result = check_destination(path, &sc.content_hash)
+        .and_then(|()| std::fs::rename(&staged.path, path).map_err(Into::into));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&staged.path);
+    }
+    result
 }
 
 /// Gather + atomically write `image_id`'s sidecar next to its RAW. Callers treat this as best-effort
@@ -183,6 +259,23 @@ pub fn read_sidecar(image_path: &str) -> Option<Sidecar> {
 /// Apply a sidecar's state into the catalog for `image_id` (edit + rating + keywords). Additive for
 /// keywords (never removes); overwrites the edit + rating.
 pub fn apply(conn: &Connection, image_id: i64, sc: &Sidecar) -> Result<(), LibError> {
+    let row = crate::query::image_by_id(conn, image_id)?
+        .ok_or_else(|| LibError::Other("Missing sidecar target".into()))?;
+    validate(sc, &row.content_hash)?;
+    // The indexer calls this inside its own transaction. A nested savepoint rolls
+    // back the entire payload even if the caller elects to skip a bad sidecar.
+    conn.execute_batch("SAVEPOINT apply_sidecar")?;
+    let result = apply_validated(conn, image_id, sc).and_then(|()| {
+        conn.execute_batch("RELEASE apply_sidecar")
+            .map_err(Into::into)
+    });
+    if result.is_err() {
+        conn.execute_batch("ROLLBACK TO apply_sidecar; RELEASE apply_sidecar")?;
+    }
+    result
+}
+
+fn apply_validated(conn: &Connection, image_id: i64, sc: &Sidecar) -> Result<(), LibError> {
     let now = now_epoch();
     if let Some(dev) = &sc.develop {
         let json = serde_json::to_string(dev)?;
@@ -205,12 +298,17 @@ pub fn hydrate_if_blank(
     image_id: i64,
     image_path: &str,
 ) -> Result<bool, LibError> {
-    let Some(sc) = read_sidecar(image_path) else {
+    let Some(sc) = read_checked(&sidecar_path(image_path))? else {
         return Ok(false);
     };
     let Some(row) = crate::query::image_by_id(conn, image_id)? else {
         return Ok(false);
     };
+    if row.path != image_path {
+        return Err(LibError::Other(
+            "Sidecar path changed before hydration".into(),
+        ));
+    }
     let blank = row.edited_at.is_none()
         && row.stars == 0
         && row.flag == "none"
@@ -234,7 +332,7 @@ fn present_image_paths(conn: &Connection) -> Result<Vec<(i64, String)>, LibError
 pub fn rebuild_from_sidecars(conn: &Connection) -> Result<usize, LibError> {
     let mut n = 0;
     for (id, path) in present_image_paths(conn)? {
-        if let Some(sc) = read_sidecar(&path) {
+        if let Some(sc) = read_checked(&sidecar_path(&path))? {
             apply(conn, id, &sc)?;
             n += 1;
         }

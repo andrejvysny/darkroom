@@ -17,7 +17,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 /// The durable half of a save: the edit and its mirror intent, in one transaction.
 fn save(db: &SharedDb, id: i64) {
     let db = db.lock().unwrap();
-    core_library::save_edit_with_intent(&db.conn, id, 7, PARAMS, core_library::now_epoch())
+    core_library::save_edit_with_intent(&db.conn, id, 6, PARAMS, core_library::now_epoch())
         .unwrap();
 }
 
@@ -74,7 +74,7 @@ fn a_queued_intent_reaches_disk_without_the_host_asking() {
         Some(serde_json::from_str::<serde_json::Value>(PARAMS).unwrap()),
         "the file carries the params the catalog committed"
     );
-    assert_eq!(sidecar.process_version, Some(7));
+    assert_eq!(sidecar.process_version, Some(6));
 
     let started = Instant::now();
     service.shutdown().expect("the mirror thread joins");

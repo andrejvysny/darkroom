@@ -66,6 +66,7 @@ pub fn write_one(
         State::Live(key, snapshot) => (key, snapshot),
         State::Gone => return Ok(SidecarOutcome::Gone),
         State::Unavailable => return Ok(SidecarOutcome::Unavailable),
+        State::Invalid(why) => return Ok(SidecarOutcome::Failed(why)),
         State::Unknown => return Ok(SidecarOutcome::Retry),
     };
     let Ok(token) = gate.capture(ImageId(image_id), key.clone()) else {
@@ -77,10 +78,17 @@ pub fn write_one(
         sidecar: snapshot.sidecar.clone(),
     };
     if let Err(error) = write(&staged) {
-        let _ = std::fs::remove_file(&staged.path);
+        // Never unlink an existing sibling that create_new refused to claim.
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            let _ = std::fs::remove_file(&staged.path);
+        }
         return Ok(SidecarOutcome::Failed(error.to_string()));
     }
     before_publish();
+    if let Err(error) = core_library::sidecar::check_destination(&snapshot.path, &key.hash) {
+        let _ = std::fs::remove_file(&staged.path);
+        return Ok(SidecarOutcome::Failed(error.to_string()));
+    }
     let fenced = gate.with_current(&token, || -> Result<SidecarOutcome, String> {
         match decide(read_state(db, image_id)?, &key, &snapshot) {
             Decision::Gone => Ok(SidecarOutcome::Gone),
@@ -164,6 +172,7 @@ enum State {
     Unavailable,
     /// The catalog could not be read — undecidable, so the intent must not be dropped.
     Unknown,
+    Invalid(String),
 }
 
 /// In-fence verdict for a freshly read state against what we captured.
@@ -199,7 +208,7 @@ fn read_state(db: &Mutex<Db>, image_id: i64) -> Result<State, String> {
             Box::new(snapshot),
         )),
         Ok(None) => Ok(State::Gone),
-        Err(_) => Ok(State::Unknown),
+        Err(error) => Ok(State::Invalid(error.to_string())),
     }
 }
 
@@ -207,7 +216,7 @@ fn decide(state: State, key: &SourceKey, snapshot: &SidecarWrite) -> Decision {
     match state {
         State::Gone => Decision::Gone,
         State::Unavailable => Decision::Unavailable,
-        State::Unknown => Decision::Retry,
+        State::Unknown | State::Invalid(_) => Decision::Retry,
         State::Live(current_key, current) => {
             if &current_key != key {
                 // Bytes or path moved under us: what we gathered describes a file that no longer
