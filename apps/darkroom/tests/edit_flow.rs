@@ -389,3 +389,53 @@ fn switch_and_immediate_quit_during_debounce_keep_both_revisions() {
     }
     again.quit();
 }
+
+#[test]
+fn catalog_refusal_blocks_quit_then_retry_commits_exactly_once_and_clears_the_error() {
+    let Some((scratch, a, _)) = catalog_with_two_images("retry") else {
+        return;
+    };
+    let mut rig = Rig::open(&scratch.catalog());
+    rig.select(a);
+    rig.edit(EditIntent::SetExposure(0.9));
+    let conn = rusqlite::Connection::open(scratch.catalog()).unwrap();
+    conn.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON edits BEGIN SELECT RAISE(ABORT,'catalog write refused'); END;").unwrap();
+    rig.quit();
+    assert!(!rig.app.is_shutdown_complete());
+    let refused = rig.snap();
+    assert!(refused.editor.save.dirty);
+    assert!(
+        matches!(&refused.error,Some(AppError::SaveFailed{image,message,..}) if image=="_A.CR3" && message.contains("catalog write refused")),
+        "{:?}",
+        refused.error
+    );
+    assert!(stored(&scratch.catalog(), a).is_none());
+    conn.execute_batch("DROP TRIGGER refuse;").unwrap();
+    drop(conn);
+    let Some(AppError::SaveFailed {
+        key: Some(key),
+        retryable: true,
+        ..
+    }) = &refused.error
+    else {
+        panic!("retry must target the failed photo")
+    };
+    rig.app
+        .dispatch(Command::RetrySave((**key).clone()))
+        .unwrap();
+    assert!(rig.snap().error.is_some(), "dispatch alone is not success");
+    rig.app.wait_idle().unwrap();
+    let saved = rig.snap();
+    assert!(!saved.editor.save.dirty);
+    assert!(saved.editor.save.last_error.is_none());
+    assert!(saved.error.is_none(), "{:?}", saved.error);
+    assert_eq!(stored(&scratch.catalog(), a).unwrap().1, 1);
+    rig.quit();
+    assert!(rig.app.is_shutdown_complete());
+    drop(rig);
+    let mut reopened = Rig::open(&scratch.catalog());
+    reopened.select(a);
+    assert_eq!(reopened.exposure(), 0.9);
+    reopened.quit();
+    assert_eq!(stored(&scratch.catalog(), a).unwrap().1, 1);
+}

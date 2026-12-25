@@ -37,6 +37,8 @@ impl ApplicationSession {
 
     pub(super) fn save_failed(&self, key: &SaveKey, message: String) -> AppError {
         AppError::SaveFailed {
+            key: Some(Box::new(key.clone())),
+            retryable: self.autosave.failure(key).is_some() && !self.autosave.is_blocked(key),
             image: self.image_label(key),
             message,
         }
@@ -65,6 +67,8 @@ impl ApplicationSession {
         Some(match key {
             Some(key) => self.save_failed(&key, UNSAVED_MESSAGE.into()),
             None => AppError::SaveFailed {
+                key: None,
+                retryable: false,
                 image: "the open image".into(),
                 message: UNSAVED_MESSAGE.into(),
             },
@@ -351,6 +355,16 @@ impl ApplicationSession {
         Ok(effects)
     }
 
+    pub(super) fn retry_save(&mut self, key: SaveKey) -> Result<Vec<Effect>, AppError> {
+        if self.barrier.is_some() || key.catalog_epoch != self.snapshot.catalog_epoch {
+            return Err(AppError::Stale);
+        }
+        let request = self.autosave.retry(key).ok_or(AppError::Stale)?;
+        let effects = self.issue_saves(vec![request]);
+        self.sync_save();
+        Ok(effects)
+    }
+
     fn issue_saves(&mut self, requests: Vec<SaveRequest>) -> Vec<Effect> {
         requests
             .into_iter()
@@ -399,6 +413,13 @@ impl ApplicationSession {
                 .completed_outcome(&key, seq, Ok(catalog_revision), now)
             {
                 Completed::Acked(ack) => {
+                    // A retry can finish after selection moves on, or after a newer
+                    // edit arrives. Only a settled save for this key clears its banner.
+                    if matches!(&self.snapshot.error, Some(AppError::SaveFailed {key:Some(failed), ..}) if **failed == key)
+                        && self.autosave.latest_unsaved(&key).is_none()
+                    {
+                        Arc::make_mut(&mut self.snapshot).error = None;
+                    }
                     if key.catalog_epoch == self.snapshot.catalog_epoch {
                         self.patch_edited_at(key.image_id.0, edited_at);
                     }
@@ -436,7 +457,12 @@ impl ApplicationSession {
                     .autosave
                     .completed_outcome(&key, seq, Err(failure), now);
                 if outcome == Completed::Failed {
-                    self.cancel_barrier(&key, message);
+                    if self.barrier.is_some() {
+                        self.cancel_barrier(&key, message);
+                    } else {
+                        let error = self.save_failed(&key, message);
+                        Arc::make_mut(&mut self.snapshot).error = Some(error);
+                    }
                 }
                 Vec::new()
             }

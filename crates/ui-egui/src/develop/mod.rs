@@ -328,23 +328,6 @@ pub(crate) fn mirror_line(mirror: &MirrorStatus) -> String {
     }
 }
 
-/// The image a save error is about, when it names one: `SaveFailed` carries the filename of the
-/// selected image or `image <id>` for another; `SourceChanged` concerns the selected image.
-fn error_image(snapshot: &ApplicationSnapshot, error: &AppError) -> Option<(ImageId, String)> {
-    let selected = snapshot.editor.image.as_ref();
-    match error {
-        AppError::SourceChanged => selected.map(|row| (ImageId(row.id), row.filename.clone())),
-        AppError::SaveFailed { image, .. } => {
-            if let Some(row) = selected.filter(|row| &row.filename == image) {
-                return Some((ImageId(row.id), row.filename.clone()));
-            }
-            let id: i64 = image.strip_prefix("image ")?.parse().ok()?;
-            Some((ImageId(id), image.clone()))
-        }
-        _ => None,
-    }
-}
-
 pub(crate) fn is_save_error(error: &AppError) -> bool {
     matches!(error, AppError::SaveFailed { .. } | AppError::SourceChanged)
 }
@@ -367,12 +350,21 @@ pub(crate) fn error_banner(
     egui::Panel::top(SAVE_ERROR_ID).show(root, |ui| {
         ui.colored_label(egui::Color32::RED, error.to_string());
         ui.horizontal(|ui| {
-            if let Some((id, name)) = error_image(snapshot, error) {
+            if let AppError::SaveFailed {
+                key: Some(key),
+                image: name,
+                retryable,
+                ..
+            } = error
+            {
+                if *retryable && ui.button("Retry save").clicked() {
+                    commands.push(Command::RetrySave((**key).clone()));
+                }
                 if ui
                     .button(format!("Discard unsaved changes to {name}"))
                     .clicked()
                 {
-                    commands.push(Command::DiscardUnsavedEdits(id));
+                    commands.push(Command::DiscardUnsavedEdits(key.image_id));
                 }
             }
             if ui.button("Dismiss").clicked() {

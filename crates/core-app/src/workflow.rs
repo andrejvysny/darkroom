@@ -213,6 +213,7 @@ pub enum Command {
     LoadDates,
     RequestShutdown,
     Edit(EditIntent),
+    RetrySave(crate::autosave::SaveKey),
     /// Explicit user decision: drop the image's unsaved edits (never one that is saving).
     DiscardUnsavedEdits(ImageId),
     /// Rate / flag / label one image; runs on the ordered catalog lane.
@@ -251,6 +252,7 @@ impl Command {
             Self::LoadFolders => ActionId::LoadFolders,
             Self::LoadDates => ActionId::LoadDates,
             Self::RequestShutdown => ActionId::RequestShutdown,
+            Self::RetrySave(_) => ActionId::RetrySave,
             Self::DiscardUnsavedEdits(_) => ActionId::DiscardUnsavedEdits,
             Self::SetCull { .. } => ActionId::SetCull,
             Self::LoadKeywords => ActionId::LoadKeywords,

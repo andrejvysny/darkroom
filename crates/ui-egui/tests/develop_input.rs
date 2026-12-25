@@ -275,6 +275,12 @@ fn nothing_is_emitted_when_not_editable() {
 fn save_failure_banner_offers_discard_and_dismiss() {
     let mut snap = snapshot(false, false);
     snap.error = Some(AppError::SaveFailed {
+        key: Some(Box::new(core_app::autosave::SaveKey {
+            catalog_epoch: snap.catalog_epoch,
+            image_id: ImageId(9),
+            content_hash: "a".repeat(64),
+        })),
+        retryable: true,
         image: "image 9".into(),
         message: "disk full".into(),
     });
@@ -323,5 +329,6 @@ fn save_failure_banner_offers_discard_and_dismiss() {
         text.contains("Sidecar: pending (revision 3)"),
         "mirror line missing"
     );
+    assert!(text.contains("Retry save"));
     assert!(text.contains("Unsaved changes"), "catalog line missing");
 }

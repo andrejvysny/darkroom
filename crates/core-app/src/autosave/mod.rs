@@ -413,6 +413,15 @@ impl Autosave {
         keys
     }
 
+    /// Only a still-dirty, failed save for these exact source bytes can be retried.
+    pub(crate) fn retry(&mut self, key: SaveKey) -> Option<SaveRequest> {
+        let entry = self.entries.get(&key)?;
+        if entry.last_error.is_none() || !entry.dispatchable() {
+            return None;
+        }
+        self.dispatch(vec![key]).pop()
+    }
+
     /// True when `key` is blocked by a changed source.
     pub fn is_blocked(&self, key: &SaveKey) -> bool {
         self.entries.get(key).is_some_and(|e| e.blocked)

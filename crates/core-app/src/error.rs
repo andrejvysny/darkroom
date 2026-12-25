@@ -64,6 +64,9 @@ pub enum AppError {
     /// A flush barrier (close/shutdown) was cancelled because saving `image` failed; the editor
     /// stays open and usable and the unsaved edit is still pending.
     SaveFailed {
+        /// The filename is for display only. Commands always use the source identity.
+        key: Option<Box<crate::autosave::SaveKey>>,
+        retryable: bool,
         image: String,
         message: String,
     },
@@ -86,9 +89,9 @@ impl fmt::Display for AppError {
             Self::Exhausted => f.write_str("application identity counter exhausted"),
             Self::SourceChanged => f.write_str("source changed — not saved"),
             Self::EditRefused(reason) => write!(f, "edit refused: {reason}"),
-            Self::SaveFailed { image, message } => write!(
+            Self::SaveFailed { image, message, .. } => write!(
                 f,
-                "Couldn't save your edits to {image}. Darkroom stayed open so nothing is lost. ({message})"
+                "Couldn't save edits to {image}. Keep Darkroom open until they are saved. ({message})"
             ),
         }
     }

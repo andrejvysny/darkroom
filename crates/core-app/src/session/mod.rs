@@ -281,7 +281,11 @@ impl ApplicationSession {
             _ => None,
         };
         let effects = self.dispatch_valid(command)?;
-        Arc::make_mut(&mut self.snapshot).error = None;
+        // An accepted command (including Retry) is not a successful save.
+        if !matches!(&self.snapshot.error, Some(AppError::SaveFailed{key:Some(key),..}) if Some(key.image_id) != discarded)
+        {
+            Arc::make_mut(&mut self.snapshot).error = None;
+        }
         let notice = match discarded {
             Some(image) => Notice::UnsavedEditsDiscarded(image),
             None => Notice::CommandAccepted(action),
@@ -295,6 +299,7 @@ impl ApplicationSession {
             Command::CloseCatalog => return self.begin_replace(BarrierKind::Close),
             Command::RequestShutdown => return self.begin_replace(BarrierKind::Shutdown),
             Command::Edit(intent) => return self.edit(intent),
+            Command::RetrySave(key) => return self.retry_save(key),
             Command::DiscardUnsavedEdits(image) => return self.discard_unsaved(image),
             Command::SetCull { image, change } => return self.set_cull(image, change),
             Command::Mutate(mutation) => return self.mutate(mutation),
