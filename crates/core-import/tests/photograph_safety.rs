@@ -499,3 +499,265 @@ fn changed_catalog_entry_blocks_trash_even_when_file_matches() {
     assert!(gone.is_empty());
     assert_eq!(errors.len(), 1);
 }
+
+#[test]
+fn move_only_trashes_a_durable_unchanged_copy_and_never_replays_removal() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    struct Probe<'a> {
+        db: &'a Mutex<Db>,
+        dir: &'a Path,
+        scenario: &'static str,
+        stopped: AtomicBool,
+        removals: AtomicUsize,
+    }
+    impl core_import::ImportControl for Probe<'_> {
+        fn should_stop(&self) -> bool {
+            self.stopped.load(Ordering::SeqCst)
+        }
+        fn committed(&self) {
+            if self.scenario == "stop" {
+                self.stopped.store(true, Ordering::SeqCst);
+            }
+        }
+        fn sync_move_storage(&self, path: &Path) -> std::io::Result<()> {
+            let is_db = path.ends_with("test.db");
+            if (self.scenario == "sync" && !is_db) || (self.scenario == "catalog" && is_db) {
+                return Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
+            }
+            if self.scenario == "eject" && !is_db {
+                fs::rename(path, self.dir.join("ejected"))?;
+            }
+            Ok(())
+        }
+        fn trash_source(&self, path: &Path) -> bool {
+            assert!(
+                matches!(self.scenario, "ok" | "trash" | "pair"),
+                "unsafe removal in {}",
+                self.scenario
+            );
+            let db = self
+                .db
+                .try_lock()
+                .expect("removal must run outside DB lock");
+            let dest:String=db.conn.query_row("SELECT path FROM images JOIN import_sessions ON import_sessions.id=images.import_session_id WHERE finished_at IS NOT NULL",[],|r|r.get(0)).unwrap();
+            assert!(Path::new(&dest).is_file());
+            self.removals.fetch_add(1, Ordering::SeqCst);
+            self.scenario != "trash"
+                && fs::rename(path, self.dir.join(path.file_name().unwrap())).is_ok()
+        }
+    }
+
+    for scenario in [
+        "ok",
+        "pair",
+        "trash",
+        "source",
+        "stop",
+        "sync",
+        "catalog",
+        "eject",
+        "db_failure",
+        "replace_same_bytes",
+        "copy",
+        "reference",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let card = dir.path().join("card");
+        let lib = dir.path().join("lib");
+        fs::create_dir(&card).unwrap();
+        let src = card.join("test.png");
+        let bytes = include_bytes!("../../../src-tauri/icons/128x128.png");
+        fs::write(&src, bytes).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1704067200))
+            .unwrap();
+        let hash = core_raw::hex(&core_raw::content_hash(bytes));
+        if scenario == "pair" {
+            fs::write(card.join("test.png.json"),format!(r#"{{"schemaVersion":1,"contentHash":"{hash}","rating":{{"stars":4,"flag":"pick"}},"keywords":[],"updatedAt":1}}"#)).unwrap();
+        }
+        let cache = ThumbCache::new(&dir.path().join("cache")).unwrap();
+        let path = dir.path().join("test.db");
+        let mode = match scenario {
+            "copy" => ImportMode::Copy,
+            "reference" => ImportMode::Reference,
+            _ => ImportMode::Move,
+        };
+        {
+            let db = Mutex::new(Db::open(&path).unwrap());
+            if scenario == "db_failure" {
+                db.lock().unwrap().conn.execute_batch("CREATE TRIGGER fail_session BEFORE UPDATE ON import_sessions BEGIN SELECT RAISE(ABORT,'disk error'); END;").unwrap();
+            }
+            let probe = Probe {
+                db: &db,
+                dir: dir.path(),
+                scenario,
+                stopped: AtomicBool::new(false),
+                removals: AtomicUsize::new(0),
+            };
+            let result = import(
+                &db,
+                &cache,
+                &card,
+                mode,
+                &lib,
+                true,
+                Pairing::Standalone,
+                |_, _, row| {
+                    if row.is_some() && matches!(scenario, "source" | "replace_same_bytes") {
+                        fs::rename(&src, dir.path().join("original")).unwrap();
+                        if scenario == "source" {
+                            fs::write(&src, b"replacement").unwrap();
+                        } else {
+                            fs::write(&src, bytes).unwrap();
+                        }
+                    }
+                },
+                &probe,
+            );
+            assert_eq!(
+                db.lock()
+                    .unwrap()
+                    .conn
+                    .query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            let calls = probe.removals.load(Ordering::SeqCst);
+            if scenario == "db_failure" {
+                assert!(result.is_err());
+                assert!(src.exists());
+                assert_eq!(calls, 0);
+                continue;
+            }
+            let stats = result.unwrap();
+            assert_eq!(stats.added, 1, "{scenario} {stats:?}");
+            let trashed = matches!(scenario, "ok" | "pair");
+            assert_eq!(
+                calls,
+                match scenario {
+                    "ok" | "trash" => 1,
+                    "pair" => 2,
+                    _ => 0,
+                },
+                "{scenario} {stats:?}"
+            );
+            assert_eq!(src.exists(), !trashed, "{scenario}");
+            assert_eq!(
+                stats.source_retained,
+                usize::from(!trashed && matches!(mode, ImportMode::Move)),
+                "{scenario}"
+            );
+            if scenario == "source" {
+                assert_eq!(fs::read(&src).unwrap(), b"replacement");
+            }
+            if scenario == "pair" {
+                assert!(dir.path().join("test.png.json").exists());
+            }
+        }
+        let db = Mutex::new(Db::open(&path).unwrap());
+        let image = core_library::image_by_id(&db.lock().unwrap().conn, 1)
+            .unwrap()
+            .unwrap();
+        if scenario != "reference" {
+            assert_eq!(Path::new(&image.path), lib.join("2024/2024-01-01/test.png"));
+        }
+        if scenario != "eject" {
+            core_raw::verify_file(Path::new(&image.path), &hash).unwrap();
+        }
+        if scenario == "trash" {
+            let probe = Probe {
+                db: &db,
+                dir: dir.path(),
+                scenario: "never",
+                stopped: AtomicBool::new(false),
+                removals: AtomicUsize::new(0),
+            };
+            let again = import(
+                &db,
+                &cache,
+                &card,
+                ImportMode::Move,
+                &lib,
+                true,
+                Pairing::Standalone,
+                |_, _, _| {},
+                &probe,
+            )
+            .unwrap();
+            assert_eq!(again.skipped, 1);
+            assert!(src.exists());
+        }
+    }
+}
+
+#[test]
+fn process_exit_after_catalog_commit_leaves_both_copies_and_retry_skips() {
+    const CHILD: &str = "DARKROOM_MOVE_CRASH_CHILD";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = Path::new(&dir);
+        let db = Mutex::new(Db::open(&dir.join("catalog.db")).unwrap());
+        let cache = ThumbCache::new(&dir.join("cache")).unwrap();
+        struct BeforeRemoval;
+        impl core_import::ImportControl for BeforeRemoval {
+            fn should_stop(&self) -> bool {
+                false
+            }
+            fn trash_source(&self, _: &Path) -> bool {
+                panic!("child passed simulated crash")
+            }
+        }
+        let _ = import(
+            &db,
+            &cache,
+            &dir.join("card"),
+            ImportMode::Move,
+            &dir.join("lib"),
+            true,
+            Pairing::Standalone,
+            |_, _, row| {
+                if row.is_some() {
+                    std::process::exit(63)
+                }
+            },
+            &BeforeRemoval,
+        );
+        panic!("child never committed");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let card = dir.path().join("card");
+    fs::create_dir(&card).unwrap();
+    let bytes = include_bytes!("../../../src-tauri/icons/128x128.png");
+    fs::write(card.join("shot.png"), bytes).unwrap();
+    let code = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "process_exit_after_catalog_commit_leaves_both_copies_and_retry_skips",
+        ])
+        .env(CHILD, dir.path())
+        .status()
+        .unwrap();
+    assert_eq!(code.code(), Some(63));
+    let db = Mutex::new(Db::open(&dir.path().join("catalog.db")).unwrap());
+    let image = core_library::image_by_id(&db.lock().unwrap().conn, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read(image.path).unwrap(), bytes);
+    let cache = ThumbCache::new(&dir.path().join("cache")).unwrap();
+    let stats = import(
+        &db,
+        &cache,
+        &card,
+        ImportMode::Copy,
+        &dir.path().join("lib"),
+        true,
+        Pairing::Standalone,
+        |_, _, _| {},
+        &RunToEnd,
+    )
+    .unwrap();
+    assert_eq!((stats.skipped, stats.added), (1, 0));
+    assert_eq!(fs::read(card.join("shot.png")).unwrap(), bytes);
+}

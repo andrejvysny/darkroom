@@ -49,7 +49,7 @@ export async function commitImport(
       sourceRetained > 0
         ? `, ${sourceRetained} original(s) retained`
         : "";
-    const errors = failed ? `, ${failed} failed — ${failures?.[0] ?? "check the source files"}` : "";
+    const errors = (failed ? `, ${failed} failed` : "") + (failures?.length ? ` — ${failures[0]}` : "");
     const pairs = paired > 0 ? `, ${paired} paired` : "";
     // Unsupported files were never copied — say so rather than leaving them silently absent.
     const bad = unsupported > 0 ? `, ${unsupported} unsupported` : "";

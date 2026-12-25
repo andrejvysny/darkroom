@@ -67,7 +67,7 @@ fn report_lines(report: &ImportReport) -> Vec<String> {
         (report.failed, "failed"),
         (report.paired, "paired"),
         (report.unsupported, "unsupported"),
-        (report.source_retained, "originals kept (trash failed)"),
+        (report.source_retained, "originals kept"),
         (report.not_processed, "not processed"),
     ] {
         if n > 0 {

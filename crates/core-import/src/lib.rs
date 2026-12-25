@@ -8,6 +8,7 @@
 //! runs UNLOCKED so concurrent IPC (library queries, etc.) stays responsive during a long import.
 
 pub mod error;
+mod move_source;
 pub mod pair;
 
 pub use error::ImportError;
@@ -59,13 +60,20 @@ impl SourceEvents for NoSourceEvents {
     fn source_changed(&mut self, _image_id: i64, _content_hash_hex: &str, _path: &str) {}
 }
 
-/// Host-supplied cooperative control. Checked only between chunks, never mid-file, so a
-/// file's copy + catalog commit is never split.
+/// Host control is checked between import chunks and before every source removal.
 pub trait ImportControl: Sync {
     /// True when the host wants the run to stop before the next chunk.
     fn should_stop(&self) -> bool;
     /// Called once, right after the first catalog row of this run is committed.
     fn committed(&self) {}
+    /// The published file and its parent directories must be stable before source removal.
+    fn sync_move_storage(&self, path: &Path) -> std::io::Result<()> {
+        move_source::sync_storage(path)
+    }
+    /// Called only for a freshly published and durably committed Move.
+    fn trash_source(&self, path: &Path) -> bool {
+        core_library::trash::make_trash_ctx().delete(path).is_ok()
+    }
     /// Run one catalog commit inside the host's publication fence. Return false (without
     /// calling `commit`) when the catalog this run started on is no longer current.
     fn commit(&self, commit: &mut dyn FnMut(&mut dyn SourceEvents)) -> bool {
@@ -152,26 +160,6 @@ pub struct SourceFile {
 pub struct DedupResult {
     pub path: String,
     pub status: SourceStatus,
-}
-
-/// A trash context that deletes silently and without involving Finder.
-///
-/// On macOS the `trash` crate's default `DeleteMethod::Finder` shells out to `osascript` →
-/// `tell application "Finder" to delete {…}` **once per call** — which plays the Trash sound,
-/// spawns a subprocess, and pulls Finder forward (a focus change that repaints the WKWebView
-/// white). Across a Move import of N files that becomes N sounds + N flashes + N subprocesses.
-/// `NsFileManager` uses `NSFileManager.trashItemAtURL` directly: silent, no subprocess, no focus
-/// change, faster. Files still land in the Trash (recoverable by dragging out); they only lose the
-/// one-click "Put Back" affordance.
-fn make_trash_ctx() -> trash::TrashContext {
-    #[allow(unused_mut)]
-    let mut ctx = trash::TrashContext::default();
-    #[cfg(target_os = "macos")]
-    {
-        use trash::macos::{DeleteMethod, TrashContextExtMacos};
-        ctx.set_delete_method(DeleteMethod::NsFileManager);
-    }
-    ctx
 }
 
 /// `YYYY/YYYY-MM-DD` from an epoch-seconds capture date (naive-as-UTC, matching how it was stored).
@@ -262,6 +250,8 @@ struct Publication {
     metadata: Option<core_library::Sidecar>,
     adopted: bool,
     published: bool,
+    original: Option<move_source::Stamp>,
+    sidecar_hash: Option<String>,
 }
 
 fn stage_bytes(
@@ -462,7 +452,6 @@ struct CommitCtx<'a> {
     session_id: i64,
     imported_at: i64,
     pairing_on: bool,
-    trash: &'a trash::TrashContext,
     options: &'a ImportOptions,
     collection: std::cell::Cell<Option<i64>>,
 }
@@ -470,6 +459,7 @@ struct CommitCtx<'a> {
 /// Mutable state threaded through the catalog step, in file order.
 #[derive(Default)]
 struct RunState {
+    moves: Vec<move_source::Pending>,
     stats: ImportStats,
     /// Content hashes already accounted for. Grows here and ONLY here: the parallel phase reads a
     /// snapshot, so two identical files inside one chunk both get processed and the second is
@@ -492,7 +482,7 @@ struct RunState {
 /// order** under brief locks — so row order, progress order, and every dedup rule are exactly what
 /// the old file-at-a-time loop produced.
 ///
-/// `control` is polled only between chunks (see [`ImportControl`]); an interrupted run still runs
+/// `control` is polled between chunks and before removals (see [`ImportControl`]); an interrupted run still runs
 /// the pairing pass and finishes the session row over what was actually committed. Every catalog
 /// write after the unlocked phase runs inside [`ImportControl::commit`]; when the fence reports the
 /// catalog gone, the run stops as if interrupted — earlier commits stay valid, `Ok(stats)` is
@@ -568,7 +558,6 @@ where
         (folder_id, seen, session_id)
     };
 
-    let trash_ctx = make_trash_ctx();
     let ctx = CommitCtx {
         db,
         control,
@@ -576,7 +565,6 @@ where
         session_id,
         imported_at: now_epoch(),
         pairing_on: pairing == Pairing::Pair,
-        trash: &trash_ctx,
         options,
         collection: Default::default(),
     };
@@ -656,19 +644,67 @@ where
         });
     }
 
-    {
-        // Attempted through the fence even after a stale stop, where it will (harmlessly) not run:
-        // a session row belonging to a discarded catalog must not fail an otherwise valid run.
-        let mut err: Option<ImportError> = None;
-        ctx.control.commit(&mut |_| {
-            let guard = db.lock().expect("import: db mutex poisoned");
-            err = finish_session(&guard.conn, &st.stats).err();
-        });
-        if let Some(e) = err {
-            return Err(e);
+    // A final FULL WAL commit syncs the session and all preceding photo,
+    // pairing, metadata and mirror-intent writes. Restore the host's policy
+    // under the same lock. Never replay a previous session's Move.
+    let mut durable = None;
+    let mut finish = Ok(());
+    let fresh = ctx.control.commit(&mut |_| {
+        let guard = db.lock().expect("import: db mutex poisoned");
+        let conn = &guard.conn;
+        let policy = if st.moves.is_empty() {
+            None
+        } else {
+            move_commit_policy(conn)
+        };
+        finish = finish_session(conn, &st.stats);
+        if let Some((sync, full)) = policy {
+            if finish.is_ok() {
+                durable = conn.path().filter(|p| !p.is_empty()).map(PathBuf::from);
+            }
+            let _ = conn.pragma_update(None, "synchronous", sync);
+            let _ = conn.pragma_update(None, "fullfsync", full);
         }
+    });
+    finish?;
+    let pairs_complete = !ctx.pairing_on
+        || st.moves.is_empty()
+        || st.stats.paired
+            == pair::detect_pairs(files)
+                .iter()
+                .map(|p| p.secondaries.len())
+                .sum::<usize>();
+    if !fresh {
+        durable = None;
     }
+    move_source::complete(&ctx, &mut st.stats, st.moves, durable, pairs_complete);
     Ok(st.stats)
+}
+
+fn move_commit_policy(conn: &Connection) -> Option<(i64, i64)> {
+    let query = |name| {
+        conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0))
+            .ok()
+    };
+    let sync = query("synchronous")?;
+    let full = query("fullfsync")?;
+    let journal = conn
+        .pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+        .ok()?;
+    if journal != "wal" {
+        return None;
+    }
+    if conn
+        .execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")
+        .is_ok()
+        && query("synchronous") == Some(2)
+        && query("fullfsync") == Some(1)
+    {
+        return Some((sync, full));
+    }
+    let _ = conn.pragma_update(None, "synchronous", sync);
+    let _ = conn.pragma_update(None, "fullfsync", full);
+    None
 }
 
 /// Outcome of cataloguing one file, distinguishing "not added" from "cannot ever be added".
@@ -773,12 +809,18 @@ fn commit_ready(
             if ctx.pairing_on {
                 st.new_ids.insert(src_path.to_path_buf(), id);
             }
-            // Move: send the original to Trash ONLY now that its copy is durably catalogued. A
-            // trash failure leaves the source in place (counted, not lost).
-            if let Some(src) = src_to_trash {
-                if publication.adopted || ctx.trash.delete(&src).is_err() {
-                    st.stats.source_retained += 1;
-                }
+            if let Some(source) = src_to_trash {
+                st.moves.push(move_source::Pending {
+                    source,
+                    original: publication.original,
+                    dest: core_library::trash::TrashTarget {
+                        id,
+                        path: processed.path,
+                        hash_hex: processed.content_hash_hex,
+                    },
+                    adopted: publication.adopted,
+                    sidecar_hash: publication.sidecar_hash,
+                });
             }
             Step::Done(row)
         }
@@ -1205,6 +1247,7 @@ fn process_one_unlocked(
     claimed: &Mutex<HashSet<PathBuf>>,
     preview_edge: Option<u32>,
 ) -> Result<Outcome, ImportError> {
+    let original = move_source::Stamp::read(src_path);
     let bytes = Arc::new(std::fs::read(src_path)?);
     let src_hash = content_hash(&bytes);
     if seen.contains(&src_hash) {
@@ -1227,11 +1270,17 @@ fn process_one_unlocked(
         }
         Err(e) => return Err(e.into()),
     };
-    let mut publication = Publication::default();
+    let mut publication = Publication {
+        original,
+        ..Default::default()
+    };
     let source_sidecar = core_library::sidecar::sidecar_path(&processed.path);
     let incoming =
         core_library::sidecar::verified_copy(&source_sidecar, &processed.content_hash_hex)
             .map_err(|e| ImportError::Sidecar(e.to_string()))?;
+    publication.sidecar_hash = incoming
+        .as_ref()
+        .map(|(_, data)| core_raw::hex(&content_hash(data)));
     let mut src_to_trash = None;
     if !matches!(mode, ImportMode::Reference) {
         let subdir = processed
