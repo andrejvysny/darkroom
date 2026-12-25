@@ -59,7 +59,7 @@ struct Rig {
 }
 
 fn hash_of(tag: u8) -> String {
-    format!("{tag:02x}").repeat(32)
+    core_raw::hex(&core_raw::content_hash(&[tag; 64]))
 }
 
 impl Rig {
@@ -308,7 +308,7 @@ fn publication_drops_when_the_content_hash_changed_during_the_render() {
                     .conn
                     .execute(
                         "UPDATE images SET content_hash = ?1 WHERE id = 1",
-                        params![vec![0x77u8; 32]],
+                        params![&core_raw::content_hash(&[0x77; 64])[..]],
                     )
                     .unwrap();
             }

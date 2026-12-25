@@ -10,16 +10,17 @@ pub struct Fix {
     dir: PathBuf,
     pub gate: PublicationGate,
     pub db: std::sync::Arc<Mutex<Db>>,
+    _workspace: tempfile::TempDir,
 }
 
 impl Fix {
     pub fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("darkroom-sidecar-write-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let workspace = tempfile::Builder::new().prefix(name).tempdir().unwrap();
+        let dir = workspace.path().to_path_buf();
         let catalog = Db::open(&dir.join("catalog.db")).unwrap();
         Self {
             dir,
+            _workspace: workspace,
             gate: PublicationGate::default(),
             db: std::sync::Arc::new(Mutex::new(catalog)),
         }
@@ -31,6 +32,7 @@ impl Fix {
         drop(self.db);
         Self {
             dir: self.dir.clone(),
+            _workspace: self._workspace,
             gate: PublicationGate::default(),
             db: std::sync::Arc::new(Mutex::new(Db::open(&self.dir.join("catalog.db")).unwrap())),
         }
