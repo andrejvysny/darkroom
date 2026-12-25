@@ -1,6 +1,8 @@
 //! Integrity regressions with disposable photographs and in-memory catalogs.
 use core_db::{rusqlite::params, Db};
-use core_library::{edits, sidecar};
+use core_import::{import, ImportMode, Pairing, RunToEnd};
+use core_library::{edits, sidecar, ThumbCache};
+use std::sync::Mutex;
 use std::{fs, path::Path};
 
 fn catalog(dir: &Path) -> (Db, i64, String) {
@@ -143,4 +145,61 @@ fn new_file_at_old_path_is_not_the_missing_original() {
         original
     );
     assert!(edits::get_edit(&db.conn, id).unwrap().is_some());
+}
+
+fn import_fixture(preexisting_copy: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let card = root.path().join("card");
+    let lib = root.path().join("lib");
+    let subdir = lib.join("2026/2026-06-06");
+    fs::create_dir_all(&card).unwrap();
+    fs::create_dir_all(&subdir).unwrap();
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/2026/2026-06-06/_55A3947.CR3");
+    let cardfile = card.join("test.CR3");
+    let dest = subdir.join("test.CR3");
+    fs::copy(fixture, &cardfile).unwrap();
+    if preexisting_copy {
+        fs::copy(&cardfile, &dest).unwrap();
+    } else {
+        fs::write(subdir.join("test.CR3.part"), b"other operation").unwrap();
+    }
+    let thumbs = ThumbCache::new(&root.path().join("thumbs")).unwrap();
+    let db = Mutex::new(Db::open_in_memory().unwrap());
+    let stats = import(
+        &db,
+        &thumbs,
+        &card,
+        ImportMode::Copy,
+        &lib,
+        true,
+        Pairing::Standalone,
+        |_, _, _| {},
+        &RunToEnd,
+    )
+    .unwrap();
+    assert!(dest.exists(), "check fixture capture date");
+    let n: i64 = db
+        .lock()
+        .unwrap()
+        .conn
+        .query_row("SELECT count(*) FROM images", [], |row| row.get(0))
+        .unwrap();
+    if preexisting_copy {
+        assert_eq!(
+            n, 1,
+            "identical destination remained uncatalogued: {stats:?}"
+        );
+    } else {
+        assert_eq!(n, 1, "import did not complete");
+        assert_eq!(
+            fs::read(subdir.join("test.CR3.part")).ok(),
+            Some(b"other operation".to_vec()),
+            "import consumed a staging file it did not create"
+        );
+    }
+}
+#[test]
+fn import_leaves_unowned_staging_file_alone() {
+    import_fixture(false)
 }
