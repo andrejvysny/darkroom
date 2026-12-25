@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Runtime};
 use tracing_subscriber::filter::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::prelude::*;
@@ -92,10 +92,7 @@ impl<'a> MakeWriter<'a> for LogWriter {
 }
 
 pub fn init<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    let app_data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("app_data_dir: {e}"))?;
+    let app_data_dir = crate::data_dir(app)?;
     fs::create_dir_all(&app_data_dir).map_err(|e| format!("create app data dir: {e}"))?;
     let config = read_config(&app_data_dir);
     let directory = config

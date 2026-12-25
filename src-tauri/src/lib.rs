@@ -47,6 +47,17 @@ mod segment;
 use state::AppState;
 use tauri::Manager;
 
+struct FixtureDirectory(std::path::PathBuf);
+
+fn data_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<std::path::PathBuf, String> {
+    if let Some(dir) = app.try_state::<FixtureDirectory>() {
+        return Ok(dir.0.clone());
+    }
+    app.path()
+        .app_data_dir()
+        .map_err(|e| format!("Cannot locate the catalog directory. {e}"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[allow(unused_mut)]
@@ -67,6 +78,11 @@ pub fn run() {
             protocol::handle_thumb(ctx, req, responder)
         })
         .setup(|app| {
+            #[cfg(debug_assertions)]
+            if let Some(workspace)=std::env::var_os("DARKROOM_QA_WORKSPACE") {
+                use core_runtime::dev_catalog::{prepare,Host};
+                app.manage(FixtureDirectory(prepare(std::path::Path::new(&workspace),Host::Legacy)?));
+            }
             // Logging must never keep the app from starting — fall back to stderr-only.
             if let Err(e) = logging::init(app.handle()) {
                 eprintln!("darkroom: file logging unavailable: {e}");

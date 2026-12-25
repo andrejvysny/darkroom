@@ -63,13 +63,24 @@ fn main() {
                 1
             }
         },
-        [arg, path] if arg == "--catalog" => match window::run_with_catalog(Some(path.into())) {
-            Ok(()) => 0,
-            Err(error) => {
-                eprintln!("{error}");
-                1
+        [arg, path] if arg == "--dev-workspace" || arg == "--catalog" => {
+            use core_runtime::dev_catalog::{prepare, Host};
+            let catalog = if arg == "--dev-workspace" {
+                prepare(std::path::Path::new(path), Host::Native)
+                    .map(|p| p.join("catalog.db"))
+                    .map_err(|e| e.to_string())
+            } else {
+                eprintln!("Opening explicit catalog {path}");
+                Ok(std::path::PathBuf::from(path))
+            };
+            match catalog.and_then(|catalog| window::run_with_catalog(Some(catalog))) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
             }
-        },
+        }
         [arg, path] if arg == "--catalog-probe" => catalog_probe(path, true),
         [arg, path, opt] if arg == "--catalog-probe" && opt == "--no-select" => {
             catalog_probe(path, false)
@@ -96,7 +107,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "usage: darkroom-native [--gpu-probe | --catalog PATH | --catalog-probe PATH [--no-select] | --photo-probe PATH [--image ID] | --import-settings FILE [--catalog PATH]]"
+                "usage: darkroom-native [--gpu-probe | --dev-workspace PATH | --catalog PATH | --catalog-probe PATH [--no-select] | --photo-probe PATH [--image ID] | --import-settings FILE [--catalog PATH]]"
             );
             1
         }

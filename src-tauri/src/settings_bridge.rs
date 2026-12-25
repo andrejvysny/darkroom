@@ -13,7 +13,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 static WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -90,10 +90,7 @@ pub async fn settings_bridge_write(
         false,
         "settings_bridge_write",
         move || {
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .map_err(|e| format!("app_data_dir: {e}"))?;
+            let data_dir = crate::data_dir(&app)?;
             let file = SettingsPaths::from_app_data_dir(data_dir).bridge_file();
             write_bridge(&file, &snapshot)
         },

@@ -1,6 +1,7 @@
 //! Concrete adapters over existing engines; no GUI or Tauri dependency.
 pub mod async_workflow;
 pub mod catalog;
+pub mod dev_catalog;
 pub mod export_io;
 pub mod import;
 pub mod jobs;

@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex};
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Runtime};
 
 /// Cached `(image_id, clean, denoised)` full-res linear buffers backing fast denoise amount re-blends.
 type DenoiseBuffers = (i64, Arc<LinearImage>, Arc<LinearImage>);
@@ -237,10 +237,7 @@ impl AppState {
     }
 
     pub fn new<R: Runtime>(app: &AppHandle<R>) -> Result<Self, String> {
-        let data_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|e| format!("app_data_dir: {e}"))?;
+        let data_dir = crate::data_dir(app)?;
         std::fs::create_dir_all(&data_dir).map_err(|e| format!("create data dir: {e}"))?;
 
         let db = core_runtime::catalog::open_database(&data_dir.join("catalog.db"))
