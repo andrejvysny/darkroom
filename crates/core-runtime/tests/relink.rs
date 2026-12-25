@@ -9,8 +9,9 @@ use std::sync::Mutex;
 #[test]
 fn cross_root_rename_is_unique_and_keeps_identity_and_metadata() {
     let tmp = tempfile::tempdir().unwrap();
-    let first = tmp.path().join("first");
-    let last = tmp.path().join("last");
+    let root = tmp.path().canonicalize().unwrap();
+    let first = root.join("first");
+    let last = root.join("last");
     std::fs::create_dir(&first).unwrap();
     std::fs::create_dir(&last).unwrap();
     let db = Db::open_in_memory().unwrap();
@@ -55,6 +56,20 @@ fn cross_root_rename_is_unique_and_keeps_identity_and_metadata() {
     std::fs::write(&dest, b"original").unwrap();
     core_library::reconcile(&db.lock().unwrap().conn).unwrap();
     assert_eq!(recover(&db, &gate, &|| true).unwrap(), 0);
+    let adjacent = core_library::sidecar::sidecar_path(dest.to_str().unwrap());
+    let mut snapshot = core_library::sidecar::gather(&db.lock().unwrap().conn, 7)
+        .unwrap()
+        .unwrap();
+    let conflict = {
+        let mut other = snapshot.clone();
+        other.rating.stars = 2;
+        serde_json::to_vec(&other).unwrap()
+    };
+    std::fs::write(&adjacent, &conflict).unwrap();
+    assert_eq!(recover(&db, &gate, &|| false).unwrap(), 0);
+    assert_eq!(std::fs::read(&adjacent).unwrap(), conflict);
+    snapshot.updated_at -= 1;
+    std::fs::write(&adjacent, serde_json::to_vec(&snapshot).unwrap()).unwrap();
     assert_eq!(recover(&db, &gate, &|| false).unwrap(), 1);
     assert!(gate.with_current(&token, || ()).is_err());
     assert_eq!(recover(&db, &gate, &|| false).unwrap(), 0);

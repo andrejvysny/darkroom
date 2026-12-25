@@ -24,6 +24,7 @@ struct Candidate {
     folder: i64,
     root: String,
     identity: FileIdentity,
+    sidecar: Option<(FileIdentity, crate::sidecar::Sidecar)>,
 }
 
 #[derive(Default)]
@@ -109,18 +110,28 @@ impl Snapshot {
             let Ok(identity) = crate::trash::verified_identity(Path::new(path), &row.hash) else {
                 continue;
             };
-            if crate::sidecar::check_destination(&crate::sidecar::sidecar_path(path), &row.hash)
-                .is_err()
-            {
-                plan.ambiguous.push(row.id);
-                continue;
-            }
+            let dest = crate::sidecar::sidecar_path(path);
+            let sidecar = match FileIdentity::capture(&dest) {
+                Ok(file) => match crate::sidecar::verified_copy(&dest, &row.hash) {
+                    Ok(Some((snapshot, _))) if file.matches(&dest) => Some((file, snapshot)),
+                    _ => {
+                        plan.ambiguous.push(row.id);
+                        continue;
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => {
+                    plan.ambiguous.push(row.id);
+                    continue;
+                }
+            };
             plan.candidates.push(Candidate {
                 row,
                 new_path: path.clone(),
                 folder: *folder,
                 root: root.clone(),
                 identity,
+                sidecar,
             });
         }
         Ok(plan)
@@ -141,11 +152,30 @@ impl Plan {
             if !absent(&r.path) || !c.identity.matches(Path::new(&c.new_path)) {
                 continue;
             }
+            // Matching media bytes do not imply matching edits. A different
+            // revision at the new location must survive until explicit review.
+            let dest = crate::sidecar::sidecar_path(&c.new_path);
+            let safe = match c.sidecar {
+                Some((file, mut disk)) => {
+                    file.matches(&dest)
+                        && crate::sidecar::gather(&tx, r.id)?.is_some_and(|mut catalog| {
+                            disk.updated_at = catalog.updated_at;
+                            catalog.keywords.sort();
+                            disk.keywords.sort();
+                            catalog == disk
+                        })
+                }
+                None => crate::trash::confirmed_absent(&dest),
+            };
+            if !safe {
+                tracing::warn!(image_id = r.id, "Conflicting sidecar at rename destination");
+                continue;
+            }
             if tx.execute(
                 "UPDATE images SET path=?1,folder_id=?2,status='present'
                  WHERE id=?3 AND path=?4 AND status=?5 AND lower(hex(content_hash))=?6
                    AND EXISTS (SELECT 1 FROM folders WHERE id=?2 AND path=?7 AND is_watched=1)
-                   AND NOT EXISTS (SELECT 1 FROM images WHERE id<>?3 AND (path=?1 OR lower(hex(content_hash))=?6))",
+                   AND NOT EXISTS (SELECT 1 FROM images WHERE id<>?3 AND (path=?1 OR content_hash=(SELECT content_hash FROM images WHERE id=?3)))",
                 params![c.new_path,c.folder,r.id,r.path,r.status,r.hash,c.root])?!=1 {continue;}
             let edited: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM edits WHERE image_id=?1)

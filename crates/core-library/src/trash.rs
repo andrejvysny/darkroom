@@ -87,6 +87,8 @@ pub struct FileIdentity {
     handle: same_file::Handle,
     len: u64,
     modified: std::time::SystemTime,
+    #[cfg(unix)]
+    changed: (i64, i64),
 }
 
 impl FileIdentity {
@@ -106,11 +108,21 @@ impl FileIdentity {
             handle: same_file::Handle::from_path(path)?,
             len: m.len(),
             modified: m.modified()?,
+            #[cfg(unix)]
+            changed: {
+                use std::os::unix::fs::MetadataExt;
+                (m.ctime(), m.ctime_nsec())
+            },
         })
     }
 
     pub fn matches(&self, path: &Path) -> bool {
         Self::capture(path).is_ok_and(|other| {
+            // The original mtime can be restored by a copying application.
+            #[cfg(unix)]
+            if self.changed != other.changed {
+                return false;
+            }
             self.handle == other.handle && self.len == other.len && self.modified == other.modified
         })
     }
