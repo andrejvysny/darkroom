@@ -203,3 +203,47 @@ fn import_fixture(preexisting_copy: bool) {
 fn import_leaves_unowned_staging_file_alone() {
     import_fixture(false)
 }
+
+#[test]
+fn no_exif_date_routes_and_indexes_by_original_mtime() {
+    for mode in [ImportMode::Copy, ImportMode::Reference] {
+        let tmp = tempfile::tempdir().unwrap();
+        let card = tmp.path().join("card");
+        fs::create_dir(&card).unwrap();
+        let src = card.join("no-exif.png");
+        fs::write(&src, include_bytes!("../../../src-tauri/icons/128x128.png")).unwrap();
+        let timestamp = 1_704_067_200;
+        fs::File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(timestamp))
+            .unwrap();
+        let db = Mutex::new(Db::open_in_memory().unwrap());
+        let thumbs = ThumbCache::new(&tmp.path().join("cache")).unwrap();
+        let root = tmp.path().join("photos");
+        let stats = import(
+            &db,
+            &thumbs,
+            &card,
+            mode,
+            &root,
+            true,
+            Pairing::Standalone,
+            |_, _, _| {},
+            &RunToEnd,
+        )
+        .unwrap();
+        assert_eq!(stats.added, 1, "{stats:?}");
+        let db = db.lock().unwrap();
+        let image = core_library::image_by_id(&db.conn, 1).unwrap().unwrap();
+        assert_eq!(image.capture_date, Some(timestamp as i64));
+        assert_eq!(core_library::date_tree(&db.conn).unwrap()[0].year, "2024");
+        if matches!(mode, ImportMode::Copy) {
+            assert_eq!(
+                Path::new(&image.path),
+                root.join("2024/2024-01-01/no-exif.png")
+            );
+        }
+    }
+}

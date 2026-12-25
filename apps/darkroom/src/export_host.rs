@@ -10,7 +10,7 @@ use core_app::export::{
 use core_app::state::ApplicationSnapshot;
 use core_model::identity::ImageId;
 use core_model::settings::{set_native, ExportLast};
-use core_runtime::export_io::local_ymd;
+use core_runtime::export_io::catalog_ymd;
 use core_runtime::import::ImportPlatform;
 use std::path::PathBuf;
 
@@ -139,7 +139,10 @@ impl ExportHost {
                 Some(ExportTarget {
                     image: *id,
                     filename: row.filename.clone(),
-                    date: local_ymd(row.capture_date.unwrap_or(row.imported_at)),
+                    date: row
+                        .capture_date
+                        .map(catalog_ymd)
+                        .unwrap_or_else(|| "unknown".into()),
                 })
             })
             .collect();

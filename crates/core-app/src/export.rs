@@ -21,8 +21,8 @@ pub const BUILTIN_PRESETS: [(&str, &str); 3] = [
     ("Name + sequence", "{original}_{seq}"),
 ];
 
-/// One photo queued for export. `date` is the local `YYYY-MM-DD` the host formatted from the
-/// capture date (else the import time); this crate has no clock or time zone.
+/// One photo queued for export. `date` is the UTC `YYYY-MM-DD` the host formatted from the
+/// capture date (else unknown); this crate has no clock or time zone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportTarget {
     pub image: ImageId,

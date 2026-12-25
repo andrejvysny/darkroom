@@ -2,7 +2,7 @@ import { developGetEdit, exportImage, type ImageRow } from "./ipc";
 import { developPersistence } from "./developPersistence";
 import { useAppStore } from "../store/app";
 
-/** One image queued for export. `captureDate`/`importedAt` feed the `{date}` token. */
+/** One image queued for export. `captureDate` feeds the `{date}` token. */
 export interface ExportTarget {
   id: number;
   path: string;
@@ -53,11 +53,11 @@ export function openExport(ids: number[]): void {
   st.setExportTargets(targets);
 }
 
-/** epoch seconds → local `YYYY-MM-DD`. */
+/** epoch seconds → UTC `YYYY-MM-DD`. */
 function ymd(epochSec: number): string {
   const d = new Date(epochSec * 1000);
   const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`;
 }
 
 // Characters illegal in a filename on macOS/Windows → replaced with '_'.
@@ -90,7 +90,7 @@ export function previewName(
 ): string {
   return applyTemplate(template, {
     original: target.filename,
-    dateStr: ymd(target.captureDate ?? target.importedAt),
+    dateStr: target.captureDate == null ? "unknown" : ymd(target.captureDate),
     seq,
   });
 }

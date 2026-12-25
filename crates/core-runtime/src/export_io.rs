@@ -3,7 +3,7 @@
 //! Export never overwrites a deliverable and never publishes over a catalog source; both rules
 //! live here so the two hosts cannot drift apart.
 
-use chrono::{Local, TimeZone};
+use chrono::{TimeZone, Utc};
 use std::io::Write;
 use std::path::Path;
 
@@ -135,10 +135,10 @@ pub fn ensure_not_source(dest: &Path, sources: &[String]) -> Result<(), String> 
     Ok(())
 }
 
-/// Epoch seconds -> local `YYYY-MM-DD` (the `{date}` export token).
-pub fn local_ymd(epoch_secs: i64) -> String {
-    Local.timestamp_opt(epoch_secs, 0).single().map_or_else(
-        || "1970-01-01".to_owned(),
+/// Epoch seconds -> UTC `YYYY-MM-DD` (the `{date}` export token).
+pub fn catalog_ymd(epoch_secs: i64) -> String {
+    Utc.timestamp_opt(epoch_secs, 0).single().map_or_else(
+        || "unknown".to_owned(),
         |t| t.format("%Y-%m-%d").to_string(),
     )
 }
@@ -274,8 +274,9 @@ mod tests {
     }
 
     #[test]
-    fn local_ymd_formats_a_day() {
-        let day = local_ymd(1_780_000_000);
+    fn catalog_ymd_formats_a_day() {
+        assert_eq!(catalog_ymd(1_704_067_200), "2024-01-01");
+        let day = catalog_ymd(1_780_000_000);
         assert_eq!(day.len(), 10);
         assert_eq!(&day[4..5], "-");
     }

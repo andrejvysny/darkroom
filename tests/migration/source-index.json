@@ -58,7 +58,7 @@
     "src/lib/canvasPaint.ts": "566a0d2d3411ed00a2b973e6965d638839d655392ddebf98251c3add515cfcd7",
     "src/lib/developPersistence.ts": "fb9405911605d34de9212763225eb085992c2ceebe8c6ab7f284b33ab3bb86b8",
     "src/lib/developRenderObservation.ts": "502f7d37c52ac2449e2dd1fa72ddd08a8a493a11d0020816e254fbac38ddb0bf",
-    "src/lib/export.ts": "f2fe4d4ecc7dfd1c9cc006659d7b653b0ff6be27a4cca7375225ba0f78facb07",
+    "src/lib/export.ts": "0621e50c935bb501d5547324b513001db3f49d5ee73ae56d2d1845a1a038d933",
     "src/lib/frame.ts": "6df10a7d30bc831eef875f7f8658821c89b134f55bd33c41556ebf16a951d060",
     "src/lib/importFlow.ts": "196b7e505ea03166ef3ef722050849ebd9f0038313325e670abcf3abfb80e3f0",
     "src/lib/ipc.ts": "37063439eec6dbb37ec211254dd7a276a97ad13da867cfb4c3ac16c905eab499",
