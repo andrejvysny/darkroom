@@ -1,9 +1,12 @@
 import { developGetEdit, exportImage, type ImageRow } from "./ipc";
+import { developPersistence } from "./developPersistence";
 import { useAppStore } from "../store/app";
 
 /** One image queued for export. `captureDate`/`importedAt` feed the `{date}` token. */
 export interface ExportTarget {
   id: number;
+  path: string;
+  contentHash: string;
   filename: string;
   captureDate: number | null;
   importedAt: number;
@@ -24,6 +27,8 @@ export interface ExportOptions {
 export function toExportTarget(row: ImageRow): ExportTarget {
   return {
     id: row.id,
+    path: row.path,
+    contentHash: row.contentHash,
     filename: row.filename,
     captureDate: row.captureDate,
     importedAt: row.importedAt,
@@ -106,23 +111,33 @@ export async function runExportBatch(
   }
   const ext = opts.format === "png" ? "png" : "jpg";
   const used = new Set<string>();
+  // Freeze all requested edits before the first render.
+  // Failed saves remain dirty even when flush() resolves.
+  const inputs = await Promise.allSettled(targets.map(async (t) => {
+    await developPersistence.flush(t.id);
+    if (developPersistence.isDirty(t.id)) {
+      throw new Error("The current edit could not be saved. Retry the save first.");
+    }
+    return developGetEdit(t.id, true);
+  }));
   let done = 0;
   let failed = 0;
   let firstError = "";
   for (let i = 0; i < targets.length; i++) {
     const t = targets[i];
     try {
-      const params = await developGetEdit(t.id);
       const name = previewName(t, opts.template, i + 1);
       let unique = name;
       for (let n = 1; used.has(unique.toLowerCase()); n++) unique = `${name}-${n}`;
       used.add(unique.toLowerCase());
       const dest = `${opts.dir}/${unique}.${ext}`;
-      await exportImage(t.id, params, opts.format, dest, opts.quality);
+      const input = inputs[i];
+      if (input.status === "rejected") throw input.reason;
+      await exportImage(t.id, input.value, opts.format, dest, opts.quality, [t.path, t.contentHash]);
       done += 1;
     } catch (error) {
       failed += 1;
-      if (!firstError) firstError = String(error);
+      if (!firstError) firstError = `${t.filename} — ${String(error)}`;
     }
     setToast(`Exporting ${done + failed} / ${targets.length}…`);
   }

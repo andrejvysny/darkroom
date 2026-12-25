@@ -22,10 +22,21 @@ mod render;
 pub use render::ExportDeps;
 
 /// One photo of a job with its already de-duplicated output file name.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ExportItem {
     pub image: ImageId,
     pub file_name: String,
+    pub expected: Option<core_runtime::publication::SourceKey>,
+    pub frozen: Option<Result<FrozenInput, String>>,
+}
+
+/// Captured together under one catalog lock. Interpretation and all pixel work
+/// remain on the worker. A missing edit is distinct from a failed read.
+#[derive(Clone, Debug)]
+pub struct FrozenInput {
+    generation: u64,
+    source: core_runtime::publication::SourceKey,
+    stored: Option<(String, i64, i64)>, // raw document, process version, catalog revision
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +77,7 @@ pub type ExportBody =
     dyn Fn(&ExportJob, &ExportItem, &AtomicBool) -> Result<Outcome, String> + Send + Sync + 'static;
 
 pub struct ExportWorker {
+    catalog: Option<Arc<core_runtime::catalog::CatalogAdapter>>,
     jobs: Option<Sender<(ExportJob, Arc<AtomicBool>)>>,
     events: Receiver<ExportEvent>,
     pending: Mutex<Vec<Weak<AtomicBool>>>,
@@ -74,9 +86,12 @@ pub struct ExportWorker {
 
 impl ExportWorker {
     pub fn production(deps: ExportDeps, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
+        let catalog = Arc::clone(&deps.catalog);
         let body: Arc<ExportBody> =
             Arc::new(move |job, item, cancel| render::export_one(&deps, job, item, cancel));
-        Self::start(body, wake)
+        let mut worker = Self::start(body, wake)?;
+        worker.catalog = Some(catalog);
+        Ok(worker)
     }
 
     pub fn start(body: Arc<ExportBody>, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
@@ -91,6 +106,7 @@ impl ExportWorker {
             })
             .map_err(|error| format!("could not start the export worker: {error}"))?;
         Ok(Self {
+            catalog: None,
             jobs: Some(jobs),
             events,
             pending: Mutex::default(),
@@ -99,7 +115,10 @@ impl ExportWorker {
     }
 
     /// Queue a job. The host starts one at a time (its view is `Running` until `Finished`).
-    pub fn start_job(&self, job: ExportJob) -> Result<(), String> {
+    pub fn start_job(&self, mut job: ExportJob) -> Result<(), String> {
+        if let Some(catalog) = &self.catalog {
+            render::freeze(catalog, &mut job)?;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         // Register before enqueue. A stop that races dequeue must remain latched.
         let mut pending = self

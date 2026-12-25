@@ -1313,8 +1313,8 @@ export const DEFAULT_PARAMS: DevelopParams = {
   denoise: { enabled: false, amount: 50 },
 };
 
-export function developGetEdit(imageId: number): Promise<DevelopParams> {
-  return invoke<DevelopParams>("develop_get_edit", { imageId });
+export function developGetEdit(imageId: number, forExport = false): Promise<DevelopParams> {
+  return invoke<DevelopParams>("develop_get_edit", { imageId, forExport });
 }
 
 /** `true` when the image's stored develop edit no longer parses — the sliders below it are defaults,
@@ -1499,6 +1499,7 @@ export function exportImage(
   format: "png" | "jpeg",
   dest: string,
   quality?: number,
+  expectedSource?: [string, string],
 ): Promise<void> {
   return invoke<void>("export_image", {
     imageId,
@@ -1506,6 +1507,7 @@ export function exportImage(
     format,
     dest,
     quality,
+    expectedSource,
   });
 }
 

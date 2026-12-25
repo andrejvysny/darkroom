@@ -443,13 +443,39 @@ pub(crate) fn stored_edit_is_unreadable(stored: Option<&str>) -> bool {
     matches!(stored, Some(json) if serde_json::from_str::<DevelopParams>(json).is_err())
 }
 
+/// Export must distinguish a genuinely unedited photo from a document this
+/// build cannot represent. Develop keeps its recovery UI for the latter.
+fn export_params(
+    conn: &core_db::rusqlite::Connection,
+    image_id: i64,
+) -> Result<DevelopParams, String> {
+    use core_model::document::{EditDocument, ReadStatus};
+    let Some((json, version)) = core_library::edits::get_edit_with_process_version(conn, image_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(DevelopParams::default());
+    };
+    let edit = EditDocument::read(json, version);
+    match (edit.status(),edit.preview()) {
+        (ReadStatus::Supported,Some(params))=>Ok(params.clone()),
+        (status,_)=>Err(format!("Photo {image_id} has an unreadable or unsupported edit ({status:?}). The original edit was preserved.")),
+    }
+}
+
 /// Saved develop params for an image (defaults if none).
 #[tauri::command]
-pub async fn develop_get_edit(app: AppHandle, image_id: i64) -> Result<DevelopParams, String> {
+pub async fn develop_get_edit(
+    app: AppHandle,
+    image_id: i64,
+    for_export: Option<bool>,
+) -> Result<DevelopParams, String> {
     crate::jobs::spawn_fallible(app.clone(), core_app::jobs::JobClass::UserCommand, true, "develop_get_edit",
         move || {
         let st = app.state::<AppState>();
         let db = st.db.lock().map_err(|e| e.to_string())?;
+        if for_export == Some(true) {
+            return export_params(&db.conn, image_id);
+        }
         let params = match core_library::get_edit(&db.conn, image_id).map_err(|e| e.to_string())? {
             Some(json) => serde_json::from_str::<DevelopParams>(&json).unwrap_or_else(|e| {
                 // Don't silently default — surface the parse failure. The stored blob is left intact
@@ -1589,6 +1615,7 @@ pub async fn export_image(
     format: String,
     dest: String,
     quality: Option<u8>,
+    expected_source: Option<(String, String)>,
 ) -> Result<(), String> {
     // JPEG encoder quality (1..=100); default 92 when unset. Ignored for PNG.
     let quality = quality.unwrap_or(92).clamp(1, 100);
@@ -1608,10 +1635,20 @@ pub async fn export_image(
             let sequence = st.publications.sequence();
             let source = {
                 let db = st.db.lock().map_err(|e| e.to_string())?;
+                // Direct IPC callers must also fail closed on unreadable edits.
+                export_params(&db.conn, image_id)?;
                 core_library::image_by_id(&db.conn, image_id)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "image not found".to_string())?
             };
+            if expected_source
+                .as_ref()
+                .is_some_and(|(path, hash)| path != &source.path || hash != &source.content_hash)
+            {
+                return Err(
+                    "The selected source changed. Reselect the photo before exporting.".to_string(),
+                );
+            }
             let token = st
                 .publications
                 .capture_at(

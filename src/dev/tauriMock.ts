@@ -715,7 +715,10 @@ const HANDLERS: Record<string, (p: Record<string, unknown>) => unknown> = {
   collection_remove_images: (p) => ids(p.imageIds).length,
 
   // Develop
-  develop_get_edit: () => structuredClone(DEFAULT_PARAMS),
+  develop_get_edit: ({ forExport }) => {
+    if (forExport && window.__darkroomEditUnreadable) throw new Error("Unreadable edit");
+    return structuredClone(DEFAULT_PARAMS);
+  },
   // Returns the committed revision, incrementing per image like the real catalog.
   develop_set_edit: (p) => {
     const id = Number(p.imageId);

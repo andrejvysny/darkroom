@@ -7,6 +7,8 @@ fn job(count: i64) -> ExportJob {
         items: (1..=count)
             .map(|id| ExportItem {
                 image: ImageId(id),
+                expected: None,
+                frozen: None,
                 file_name: format!("{id}.jpg"),
             })
             .collect(),

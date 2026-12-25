@@ -232,9 +232,36 @@ impl ExportHost {
             .zip(self.view.planned_names())
             .map(|(target, file_name)| ExportItem {
                 image: target.image,
+                expected: snapshot
+                    .editor
+                    .image
+                    .as_ref()
+                    .filter(|row| row.id == target.image.0)
+                    .or_else(|| {
+                        snapshot
+                            .library
+                            .rows
+                            .iter()
+                            .find(|row| row.id == target.image.0)
+                    })
+                    .map(|row| core_runtime::publication::SourceKey {
+                        path: row.path.clone(),
+                        hash: row.content_hash.clone(),
+                    }),
+                frozen: None,
                 file_name,
             })
             .collect();
+        if let Some(selected) = snapshot.editor.selected {
+            if self.view.targets.iter().any(|t| t.image == selected)
+                && snapshot.editor.save.last_error.is_some()
+            {
+                self.view.error = Some(
+                    "The open edit could not be saved. Retry the save before exporting.".into(),
+                );
+                return;
+            }
+        }
         let open_doc = snapshot
             .editor
             .selected

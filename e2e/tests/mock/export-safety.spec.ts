@@ -14,18 +14,47 @@ test("an existing JPEG is reported and the batch continues with a distinct name"
     };
     w.__darkroomExistingExport = "/out/IMG_1234.jpg";
     const targets = ["IMG_1234.CR3", "img_1234.jpg"].map((filename, id) => ({
-      id: id + 1, filename, captureDate: null, importedAt: 0,
+      id: id + 1, filename, path: `/src/${filename}`, contentHash: "fixture", captureDate: null, importedAt: 0,
     }));
     await runExportBatch(targets, {
       dir: "/out", template: "{original}", format: "jpeg", quality: 92,
     });
     return {
       toast: useAppStore.getState().toast,
+      order: w.__darkroomIpcLog.filter((x) => ["develop_get_edit", "export_image"].includes(x.cmd)).map((x) => x.cmd),
       attempts: w.__darkroomIpcLog.filter((x) => x.cmd === "export_image").map((x) => x.payload?.dest),
     };
   });
+  expect(result.order.slice(-4)).toEqual(["develop_get_edit", "develop_get_edit", "export_image", "export_image"]);
   expect(result.attempts).toEqual(["/out/IMG_1234.jpg", "/out/img_1234-1.jpg"]);
   expect(result.toast).toContain("Exported 1, 1 failed");
   expect(result.toast).toContain("IMG_1234.jpg");
   expect(result.toast).toContain("already exists");
+});
+
+test("an unreadable edit refuses export before pixels are requested", async ({ page }) => {
+  await page.goto("/");
+  await page.waitForSelector("[data-testid=thumb-cell]");
+  const result = await page.evaluate(async () => {
+    const modulePath = "/src/lib/export.ts";
+    const storePath = "/src/store/app.ts";
+    const { runExportBatch, toExportTarget } = await import(modulePath);
+    const { useAppStore } = await import(storePath);
+    const w = window as Window & {
+      __darkroomEditUnreadable: boolean;
+      __darkroomIpcLog: { cmd: string }[];
+    };
+    w.__darkroomEditUnreadable = true;
+    const target = toExportTarget(useAppStore.getState().libraryImages[0]);
+    await runExportBatch([target], {
+      dir: "/out", template: "{original}", format: "jpeg", quality: 92,
+    });
+    return {
+      toast: useAppStore.getState().toast, name: target.filename,
+      attempts: w.__darkroomIpcLog.filter((x) => x.cmd === "export_image").length,
+    };
+  });
+  expect(result.attempts).toBe(0);
+  expect(result.toast).toContain(result.name);
+  expect(result.toast).toContain("Unreadable edit");
 });
