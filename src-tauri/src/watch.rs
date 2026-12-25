@@ -187,6 +187,7 @@ pub fn spawn_watcher(app: AppHandle) -> Option<RecommendedWatcher> {
 /// Run a startup reconcile (catch changes made while the app was closed) and notify the UI.
 pub fn reconcile_on_launch(app: &AppHandle) {
     reconcile_status(app);
+    recover_moves(app);
     let _ = app.emit("library:changed", ());
 }
 
@@ -215,6 +216,7 @@ pub(crate) fn sync<R: Runtime>(app: &AppHandle<R>) {
     }
 
     let mut changed = reconcile_status(app);
+    changed |= recover_moves(app);
     for root in watched_roots(app) {
         if st.workers.is_stopping() {
             break;
@@ -223,6 +225,30 @@ pub(crate) fn sync<R: Runtime>(app: &AppHandle<R>) {
     }
     if changed {
         let _ = app.emit("library:changed", ());
+    }
+}
+
+fn recover_moves<R: Runtime>(app: &AppHandle<R>) -> bool {
+    let st = app.state::<AppState>();
+    let generation = st.publication.generation.load(Ordering::SeqCst);
+    let stopped = || {
+        st.workers.is_stopping()
+            || st.publication.is_active()
+            || st.publication.generation.load(Ordering::SeqCst) != generation
+    };
+    if stopped() {
+        return false;
+    }
+    match core_runtime::relink::recover(&st.db, &st.publications, &stopped) {
+        Ok(n) if n > 0 => {
+            st.publications.with_mutation(|| st.clear_source_caches());
+            true
+        }
+        Err(error) => {
+            tracing::warn!(%error,"Photo relink deferred");
+            false
+        }
+        _ => false,
     }
 }
 

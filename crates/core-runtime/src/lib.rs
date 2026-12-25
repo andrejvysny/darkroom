@@ -8,6 +8,7 @@ pub mod jobs;
 pub mod presets;
 pub mod preview;
 pub mod publication;
+pub mod relink;
 pub mod save_barrier;
 pub mod settings_store;
 pub mod sidecar;

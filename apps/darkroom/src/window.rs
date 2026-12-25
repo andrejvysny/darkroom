@@ -100,6 +100,7 @@ struct State {
     thumbs: Option<ThumbStore>,
     /// Export dialog state and the render worker behind it.
     export: crate::export_host::ExportHost,
+    relink: Option<core_runtime::relink::Watch>,
     /// Keeps a rendered large preview on disk for every photo; `None` without a catalog or when it
     /// could not start (embedded previews then stay).
     previews: Option<core_runtime::preview::PreviewService>,
@@ -178,6 +179,14 @@ impl State {
             })
             .transpose()
             .map_err(|e| e.to_string())?;
+        let relink = application.as_ref().and_then(|app| {
+            let redraw = proxy.clone();
+            core_runtime::relink::Watch::start(app.catalog(), move || {
+                let _ = redraw.send_event(UserEvent::Wake(Some(Instant::now())));
+            })
+            .map_err(|error| settings.note(format!("Automatic relink unavailable ({error})")))
+            .ok()
+        });
         // A mirror that could not start costs the session its sidecars, not the window: same
         // status-area notice path as the settings diagnostics, never a failed launch.
         if let Some(error) = application.as_ref().and_then(|a| a.mirror_error()) {
@@ -337,6 +346,7 @@ impl State {
             },
             thumbs,
             export: crate::export_host::ExportHost::new(export_worker),
+            relink,
             previews,
             preview_focus: None,
         })
@@ -382,7 +392,11 @@ impl State {
         }
         // The report itself is shown from the import view; the refresh covers failed runs too.
         let _ = application.take_import_finished();
-        if application.take_import_refresh() {
+        let relinked = self
+            .relink
+            .as_ref()
+            .is_some_and(|watch| watch.take_changed());
+        if application.take_import_refresh() || relinked {
             changed = true;
             for command in [
                 Command::RefreshLibrary,
@@ -445,6 +459,7 @@ impl State {
     }
 
     fn shutdown_photo(&mut self) -> Result<(), String> {
+        self.relink.take();
         // First: its renders use the GPU the other services share.
         let previews = self
             .previews
@@ -855,6 +870,9 @@ impl ApplicationHandler<UserEvent> for App {
                 state.resize(size);
             }
             WindowEvent::Focused(true) => {
+                if let Some(watch) = &state.relink {
+                    watch.notify();
+                }
                 if let Some(store) = state.thumbs.as_ref() {
                     store.invalidate_presence();
                 }

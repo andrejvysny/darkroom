@@ -38,7 +38,7 @@
     "src-tauri/src/trash_flow.rs": "ca3b40176b1817632df6f3e2efeeed88148cadf84c98e456557160f97c7db28f",
     "src-tauri/src/trash_flow/dedup.rs": "6afa45b374fa0b3d52974da319df5784f1a65bf7155c86c5f5a847d1c8353297",
     "src-tauri/src/trash_flow/tests.rs": "857fdfdeb784645f7f6685485caba2dc2d7d4a6e2ca0fda0c0f4707caa705915",
-    "src-tauri/src/watch.rs": "0f8dff160c6f359025d4f92a55346dd4a54b41c3a6ad2d469310f0cf14fd42da",
+    "src-tauri/src/watch.rs": "12466d8e83c7621b99559899c27eb62f6012b0a25c0f948b5b2c0c964bdb0e35",
     "src-tauri/src/watch/tests.rs": "bacc36131ccdb969cb0483d184ee77a87954a30d85485a7010f0ab172e3dca3a",
     "src/App.tsx": "fb0f1ffef1b71cad814cf5ae39b5583c2b61eeeda3d352ffb86c20bc67be394f",
     "src/components/CommandPalette.tsx": "a51b7631b7cf96c81541ed495954961863a6a88fddad2d2c028ed2bdcc455e52",

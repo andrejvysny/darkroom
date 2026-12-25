@@ -70,7 +70,7 @@ pub fn now_epoch() -> i64 {
         .unwrap_or(0)
 }
 
-fn is_supported(path: &Path) -> bool {
+pub(crate) fn is_supported(path: &Path) -> bool {
     // Hidden files are never images: Finder writes `._IMG_0001.CR3` AppleDouble shadows onto
     // exFAT cards, and they carry the RAW's extension while holding only metadata bytes.
     let hidden = path

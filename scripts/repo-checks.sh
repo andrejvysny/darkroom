@@ -36,7 +36,7 @@ step "photographic integrity"
 cargo test --locked -p core-import --test photograph_safety \
   -p core-library --test delete_rejected \
   -p core-dedup --test grouping --test resolve \
-  -p core-runtime --test catalog_ops
+  -p core-runtime --test catalog_ops --test relink
 if [ "$mode" = "integrity" ]; then
   exit 0
 fi
