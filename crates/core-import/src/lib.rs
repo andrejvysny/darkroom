@@ -8,6 +8,7 @@
 //! runs UNLOCKED so concurrent IPC (library queries, etc.) stays responsive during a long import.
 
 pub mod error;
+mod move_source;
 pub mod pair;
 
 pub use error::ImportError;
@@ -20,7 +21,7 @@ use core_library::{
     image_by_id, insert_image, now_epoch, process_bytes, relink_missing_image, FailureFacts,
     ImageRow, ProcessedImage, ThumbCache, THUMB_SIZE,
 };
-use core_raw::{content_hash, hash_file, read_metadata, source_from_bytes};
+use core_raw::{content_hash, hash_file};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -59,13 +60,20 @@ impl SourceEvents for NoSourceEvents {
     fn source_changed(&mut self, _image_id: i64, _content_hash_hex: &str, _path: &str) {}
 }
 
-/// Host-supplied cooperative control. Checked only between chunks, never mid-file, so a
-/// file's copy + catalog commit is never split.
+/// Host control is checked between import chunks and before every source removal.
 pub trait ImportControl: Sync {
     /// True when the host wants the run to stop before the next chunk.
     fn should_stop(&self) -> bool;
     /// Called once, right after the first catalog row of this run is committed.
     fn committed(&self) {}
+    /// The published file and its parent directories must be stable before source removal.
+    fn sync_move_storage(&self, path: &Path) -> std::io::Result<()> {
+        move_source::sync_storage(path)
+    }
+    /// Called only for a freshly published and durably committed Move.
+    fn trash_source(&self, path: &Path) -> bool {
+        core_library::trash::make_trash_ctx().delete(path).is_ok()
+    }
     /// Run one catalog commit inside the host's publication fence. Return false (without
     /// calling `commit`) when the catalog this run started on is no longer current.
     fn commit(&self, commit: &mut dyn FnMut(&mut dyn SourceEvents)) -> bool {
@@ -90,6 +98,8 @@ pub struct ImportStats {
     pub added: usize,
     pub skipped: usize,
     pub failed: usize,
+    /// Per-photo failures, retained so a retry can identify its input.
+    pub failures: Vec<String>,
     /// Move-mode files that were catalogued but whose original could NOT be sent to Trash
     /// (the library copy is intact; the source was left in place). Distinct from `failed`.
     pub source_retained: usize,
@@ -150,26 +160,6 @@ pub struct SourceFile {
 pub struct DedupResult {
     pub path: String,
     pub status: SourceStatus,
-}
-
-/// A trash context that deletes silently and without involving Finder.
-///
-/// On macOS the `trash` crate's default `DeleteMethod::Finder` shells out to `osascript` →
-/// `tell application "Finder" to delete {…}` **once per call** — which plays the Trash sound,
-/// spawns a subprocess, and pulls Finder forward (a focus change that repaints the WKWebView
-/// white). Across a Move import of N files that becomes N sounds + N flashes + N subprocesses.
-/// `NsFileManager` uses `NSFileManager.trashItemAtURL` directly: silent, no subprocess, no focus
-/// change, faster. Files still land in the Trash (recoverable by dragging out); they only lose the
-/// one-click "Put Back" affordance.
-fn make_trash_ctx() -> trash::TrashContext {
-    #[allow(unused_mut)]
-    let mut ctx = trash::TrashContext::default();
-    #[cfg(target_os = "macos")]
-    {
-        use trash::macos::{DeleteMethod, TrashContextExtMacos};
-        ctx.set_delete_method(DeleteMethod::NsFileManager);
-    }
-    ctx
 }
 
 /// `YYYY/YYYY-MM-DD` from an epoch-seconds capture date (naive-as-UTC, matching how it was stored).
@@ -251,19 +241,61 @@ fn preload_present_hashes(conn: &Connection) -> Result<HashSet<[u8; 32]>, Import
     Ok(seen)
 }
 
+/// Private stages live beside the destination. Dropping a pending item removes
+/// only its uncommitted stages, including on duplicate, shutdown and stale runs.
+#[derive(Default)]
+struct Publication {
+    photo: Option<tempfile::NamedTempFile>,
+    sidecar: Option<tempfile::NamedTempFile>,
+    metadata: Option<core_library::Sidecar>,
+    adopted: bool,
+    published: bool,
+    original: Option<move_source::Stamp>,
+    sidecar_hash: Option<String>,
+}
+
+fn stage_bytes(
+    dir: &Path,
+    bytes: &[u8],
+    expected: &[u8; 32],
+) -> std::io::Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let mut file = tempfile::Builder::new()
+        .prefix(".darkroom-import-")
+        .suffix(".part")
+        .tempfile_in(dir)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    core_raw::verify_file(file.path(), &core_raw::hex(expected))?;
+    Ok(file)
+}
+
+impl Publication {
+    fn publish(&mut self, path: &str) -> std::io::Result<()> {
+        if let Some(photo) = self.photo.take() {
+            photo.persist_noclobber(path).map_err(|e| e.error)?;
+            self.published = true;
+        }
+        if let Some(sidecar) = self.sidecar.take() {
+            sidecar
+                .persist_noclobber(core_library::sidecar::sidecar_path(path))
+                .map_err(|e| e.error)?;
+        }
+        Ok(())
+    }
+}
+
 /// Outcome of the unlocked per-file processing phase, consumed by the (briefly-locked) catalog step.
 enum Outcome {
     /// Content already `present` in the catalog (pre-copy hash match) — nothing was copied. Carries
     /// the hash so pairing can still resolve this path to its existing catalog row.
     Skip([u8; 32]),
-    /// A byte-identical file already sits at the destination — skip, but remember the hash so a
-    /// later duplicate on the same card short-circuits before copying.
-    SkipSeen([u8; 32]),
     /// Copied (or referenced) + processed; ready to catalog. `src_to_trash` is `Some` (Move mode,
     /// after a hash-verified copy) and is trashed by the caller *only after* the row is committed.
     /// `processed` is boxed — it dwarfs the other variants, so inline it would bloat every `Outcome`.
     Ready {
         processed: Box<ProcessedImage>,
+        publication: Box<Publication>,
         src_hash: [u8; 32],
         src_to_trash: Option<PathBuf>,
     },
@@ -342,21 +374,92 @@ fn worker_count(mode: ImportMode) -> usize {
     }
 }
 
+/// Metadata to apply to every freshly-imported row (Lightroom "Apply During Import"). All optional.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportOptions {
+    /// Star rating 0–5 to stamp on imported images.
+    pub rating: Option<i64>,
+    /// Flag ("pick" | "reject"); "none"/absent leaves it unset.
+    pub flag: Option<String>,
+    /// Keyword names to attach (created on demand).
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    /// Existing collection to add the batch to.
+    pub collection_id: Option<i64>,
+    /// New collection name (created when `collection_id` is absent).
+    pub new_collection: Option<String>,
+}
+
+impl ImportOptions {
+    /// Called within the image transaction. Cache a newly created collection only after commit.
+    fn apply(
+        &self,
+        conn: &Connection,
+        id: i64,
+        current: Option<i64>,
+    ) -> Result<Option<i64>, ImportError> {
+        let mut mirror = false;
+        if let Some(stars) = self.rating {
+            if !(0..=5).contains(&stars) {
+                return Err(ImportError::Sidecar("Invalid star rating".into()));
+            }
+            core_library::set_rating(conn, id, stars)?;
+            mirror = true;
+        }
+        match self.flag.as_deref() {
+            Some(flag @ ("pick" | "reject")) => {
+                core_library::set_flag(conn, id, flag)?;
+                mirror = true;
+            }
+            Some("none" | "") | None => {}
+            _ => return Err(ImportError::Sidecar("Invalid import flag".into())),
+        }
+        for word in self
+            .keywords
+            .iter()
+            .map(|k| k.trim())
+            .filter(|k| !k.is_empty())
+        {
+            core_library::keywords::add_keyword_to_image(conn, id, word)?;
+            mirror = true;
+        }
+        let collection = match (
+            current.or(self.collection_id),
+            self.new_collection.as_deref(),
+        ) {
+            (Some(cid), _) => Some(cid),
+            (None, Some(name)) if !name.trim().is_empty() => {
+                Some(core_library::create_collection(conn, name, false, None)?)
+            }
+            _ => None,
+        };
+        if let Some(cid) = collection {
+            core_library::add_images_to_collection(conn, cid, &[id])?;
+        }
+        if mirror {
+            core_library::outbox::queue_metadata(conn, id)?;
+        }
+        Ok(collection)
+    }
+}
+
 /// Run-constant inputs of the catalog step, so the per-file helpers stay short.
 struct CommitCtx<'a> {
     db: &'a Mutex<Db>,
     control: &'a dyn ImportControl,
-    mode: ImportMode,
     folder_id: i64,
     session_id: i64,
     imported_at: i64,
     pairing_on: bool,
-    trash: &'a trash::TrashContext,
+    options: &'a ImportOptions,
+    collection: std::cell::Cell<Option<i64>>,
 }
 
 /// Mutable state threaded through the catalog step, in file order.
 #[derive(Default)]
 struct RunState {
+    moves: Vec<move_source::Pending>,
     stats: ImportStats,
     /// Content hashes already accounted for. Grows here and ONLY here: the parallel phase reads a
     /// snapshot, so two identical files inside one chunk both get processed and the second is
@@ -379,7 +482,7 @@ struct RunState {
 /// order** under brief locks — so row order, progress order, and every dedup rule are exactly what
 /// the old file-at-a-time loop produced.
 ///
-/// `control` is polled only between chunks (see [`ImportControl`]); an interrupted run still runs
+/// `control` is polled between chunks and before removals (see [`ImportControl`]); an interrupted run still runs
 /// the pairing pass and finishes the session row over what was actually committed. Every catalog
 /// write after the unlocked phase runs inside [`ImportControl::commit`]; when the fence reports the
 /// catalog gone, the run stops as if interrupted — earlier commits stay valid, `Ok(stats)` is
@@ -394,6 +497,39 @@ pub fn import_files<F>(
     library_root: &Path,
     pairing: Pairing,
     preview_edge: Option<u32>,
+    progress: F,
+    control: &dyn ImportControl,
+) -> Result<ImportStats, ImportError>
+where
+    F: Fn(usize, usize, Option<&ImageRow>),
+{
+    import_files_with_options(
+        db,
+        thumbs,
+        source,
+        files,
+        mode,
+        library_root,
+        pairing,
+        preview_edge,
+        &ImportOptions::default(),
+        progress,
+        control,
+    )
+}
+
+/// Import with marks committed atomically per photo, including its mirror intent.
+#[allow(clippy::too_many_arguments)]
+pub fn import_files_with_options<F>(
+    db: &Mutex<Db>,
+    thumbs: &ThumbCache,
+    source: &Path,
+    files: &[PathBuf],
+    mode: ImportMode,
+    library_root: &Path,
+    pairing: Pairing,
+    preview_edge: Option<u32>,
+    options: &ImportOptions,
     progress: F,
     control: &dyn ImportControl,
 ) -> Result<ImportStats, ImportError>
@@ -422,16 +558,15 @@ where
         (folder_id, seen, session_id)
     };
 
-    let trash_ctx = make_trash_ctx();
     let ctx = CommitCtx {
         db,
         control,
-        mode,
         folder_id,
         session_id,
         imported_at: now_epoch(),
         pairing_on: pairing == Pairing::Pair,
-        trash: &trash_ctx,
+        options,
+        collection: Default::default(),
     };
     let mut st = RunState {
         stats: ImportStats {
@@ -477,14 +612,9 @@ where
                 })
                 .collect()
         });
-        // `Option` so a stale stop can leave the chunk's untouched outcomes in place: they are
-        // scanned for orphan library copies below. Each outcome is taken exactly once.
-        let mut pending: Vec<Option<Result<Outcome, ImportError>>> =
-            outcomes.into_iter().map(Some).collect();
-        let mut stale_at: Option<usize> = None;
-        for k in 0..pending.len() {
-            let outcome = pending[k].take().expect("import: outcome taken once");
-            match commit_one(&ctx, &mut st, &chunk[k], outcome) {
+        // A stale stop drops the remaining owned stages without touching final paths.
+        for (src_path, outcome) in chunk.iter().zip(outcomes) {
+            match commit_one(&ctx, &mut st, src_path, outcome) {
                 Step::Done(row) => {
                     if row.is_some() && !commit_notified {
                         commit_notified = true;
@@ -494,24 +624,14 @@ where
                     progress(done, total, row.as_deref());
                 }
                 Step::Stale => {
-                    stale_at = Some(k);
+                    stale = true;
                     break;
                 }
             }
         }
-        if let Some(k) = stale_at {
+        if stale {
             st.stats.interrupted = true;
-            st.stats.not_processed = total - done; // the stale file itself included
-                                                   // The rest of the chunk was already copied, but its rows can never land — those
-                                                   // copies are orphans no rescan can adopt. Reference mode owns nothing to remove.
-            if !matches!(mode, ImportMode::Reference) {
-                for o in pending.iter().skip(k + 1).filter_map(Option::as_ref) {
-                    if let Ok(Outcome::Ready { processed, .. }) = o {
-                        remove_orphan_copy(Path::new(&processed.path));
-                    }
-                }
-            }
-            stale = true;
+            st.stats.not_processed = total - done;
             break;
         }
     }
@@ -524,19 +644,67 @@ where
         });
     }
 
-    {
-        // Attempted through the fence even after a stale stop, where it will (harmlessly) not run:
-        // a session row belonging to a discarded catalog must not fail an otherwise valid run.
-        let mut err: Option<ImportError> = None;
-        ctx.control.commit(&mut |_| {
-            let guard = db.lock().expect("import: db mutex poisoned");
-            err = finish_session(&guard.conn, &st.stats).err();
-        });
-        if let Some(e) = err {
-            return Err(e);
+    // A final FULL WAL commit syncs the session and all preceding photo,
+    // pairing, metadata and mirror-intent writes. Restore the host's policy
+    // under the same lock. Never replay a previous session's Move.
+    let mut durable = None;
+    let mut finish = Ok(());
+    let fresh = ctx.control.commit(&mut |_| {
+        let guard = db.lock().expect("import: db mutex poisoned");
+        let conn = &guard.conn;
+        let policy = if st.moves.is_empty() {
+            None
+        } else {
+            move_commit_policy(conn)
+        };
+        finish = finish_session(conn, &st.stats);
+        if let Some((sync, full)) = policy {
+            if finish.is_ok() {
+                durable = conn.path().filter(|p| !p.is_empty()).map(PathBuf::from);
+            }
+            let _ = conn.pragma_update(None, "synchronous", sync);
+            let _ = conn.pragma_update(None, "fullfsync", full);
         }
+    });
+    finish?;
+    let pairs_complete = !ctx.pairing_on
+        || st.moves.is_empty()
+        || st.stats.paired
+            == pair::detect_pairs(files)
+                .iter()
+                .map(|p| p.secondaries.len())
+                .sum::<usize>();
+    if !fresh {
+        durable = None;
     }
+    move_source::complete(&ctx, &mut st.stats, st.moves, durable, pairs_complete);
     Ok(st.stats)
+}
+
+fn move_commit_policy(conn: &Connection) -> Option<(i64, i64)> {
+    let query = |name| {
+        conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0))
+            .ok()
+    };
+    let sync = query("synchronous")?;
+    let full = query("fullfsync")?;
+    let journal = conn
+        .pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+        .ok()?;
+    if journal != "wal" {
+        return None;
+    }
+    if conn
+        .execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")
+        .is_ok()
+        && query("synchronous") == Some(2)
+        && query("fullfsync") == Some(1)
+    {
+        return Some((sync, full));
+    }
+    let _ = conn.pragma_update(None, "synchronous", sync);
+    let _ = conn.pragma_update(None, "fullfsync", full);
+    None
 }
 
 /// Outcome of cataloguing one file, distinguishing "not added" from "cannot ever be added".
@@ -561,7 +729,12 @@ fn commit_one(
         Ok(o) => o,
         Err(e) => {
             st.stats.failed += 1;
-            if record_source_failure(ctx.db, src_path, &failure_facts(&e), ctx.imported_at) {
+            st.stats
+                .failures
+                .push(format!("{} — {e}", src_path.display()));
+            if !matches!(&e, ImportError::Sidecar(_))
+                && record_source_failure(ctx.db, src_path, &failure_facts(&e), ctx.imported_at)
+            {
                 st.stats.unsupported += 1;
             }
             return Step::Done(None);
@@ -576,18 +749,13 @@ fn commit_one(
             st.stats.skipped += 1;
             Step::Done(None)
         }
-        Outcome::SkipSeen(h) => {
-            st.seen.insert(h);
-            if ctx.pairing_on {
-                st.src_hashes.insert(src_path.to_path_buf(), h);
-            }
-            st.stats.skipped += 1;
-            Step::Done(None)
-        }
         Outcome::Unsupported(err) => {
             // No copy was made and the source is untouched — only the record is written.
             st.stats.failed += 1;
             st.stats.unsupported += 1;
+            st.stats
+                .failures
+                .push(format!("{} — {err}", src_path.display()));
             record_source_failure(
                 ctx.db,
                 src_path,
@@ -598,9 +766,18 @@ fn commit_one(
         }
         Outcome::Ready {
             processed,
+            publication,
             src_hash,
             src_to_trash,
-        } => commit_ready(ctx, st, src_path, *processed, src_hash, src_to_trash),
+        } => commit_ready(
+            ctx,
+            st,
+            src_path,
+            *processed,
+            src_hash,
+            src_to_trash,
+            *publication,
+        ),
     }
 }
 
@@ -613,15 +790,10 @@ fn commit_ready(
     processed: ProcessedImage,
     src_hash: [u8; 32],
     src_to_trash: Option<PathBuf>,
+    mut publication: Publication,
 ) -> Step {
-    // An earlier file of the SAME chunk carried identical bytes. The parallel phase saw `seen`
-    // before that hash was recorded, so this file was copied+processed anyway; treat it exactly like
-    // the pre-copy `Skip` it would have been, and delete the redundant copy. The source is never
-    // trashed here — the file that "won" is a different original.
+    // An in-chunk duplicate never publishes a file, and never trashes its source.
     if st.seen.contains(&src_hash) {
-        if !matches!(ctx.mode, ImportMode::Reference) {
-            remove_orphan_copy(Path::new(&processed.path));
-        }
         if ctx.pairing_on {
             st.src_hashes.insert(src_path.to_path_buf(), src_hash);
         }
@@ -629,40 +801,45 @@ fn commit_ready(
         return Step::Done(None);
     }
 
-    match insert_catalog_row(ctx, src_path, &processed) {
-        CatalogStep::Stale => {
-            // Never trash the source — its bytes never made it into a catalog. The library copy is
-            // an orphan the moment this run's catalog identity is void.
-            if !matches!(ctx.mode, ImportMode::Reference) {
-                remove_orphan_copy(Path::new(&processed.path));
-            }
-            Step::Stale
-        }
+    match insert_catalog_row(ctx, src_path, &processed, &mut publication) {
+        CatalogStep::Stale => Step::Stale,
         CatalogStep::Committed(Ok(Some((id, row)))) => {
             st.stats.added += 1;
             st.seen.insert(src_hash);
             if ctx.pairing_on {
                 st.new_ids.insert(src_path.to_path_buf(), id);
             }
-            // Move: send the original to Trash ONLY now that its copy is durably catalogued. A
-            // trash failure leaves the source in place (counted, not lost).
-            if let Some(src) = src_to_trash {
-                if ctx.trash.delete(&src).is_err() {
-                    st.stats.source_retained += 1;
-                }
+            if let Some(source) = src_to_trash {
+                st.moves.push(move_source::Pending {
+                    source,
+                    original: publication.original,
+                    dest: core_library::trash::TrashTarget {
+                        id,
+                        path: processed.path,
+                        hash_hex: processed.content_hash_hex,
+                    },
+                    adopted: publication.adopted,
+                    sidecar_hash: publication.sidecar_hash,
+                });
             }
             Step::Done(row)
         }
         CatalogStep::Committed(Ok(None)) => {
-            // The hash turned out to be in the catalog after all (it was absent from the `present`
-            // snapshot this run started from). The copy is an orphan no rescan can adopt.
-            if !matches!(ctx.mode, ImportMode::Reference) {
-                remove_orphan_copy(Path::new(&processed.path));
-            }
             st.stats.skipped += 1;
             Step::Done(None)
         }
-        CatalogStep::Committed(Err(_)) => {
+        CatalogStep::Committed(Err(error)) => {
+            let detail = if publication.published || publication.adopted {
+                format!(
+                    "Copy at {}. Catalog changes rolled back. Retry import. {error}",
+                    processed.path
+                )
+            } else {
+                error.to_string()
+            };
+            st.stats
+                .failures
+                .push(format!("{} — {detail}", src_path.display()));
             st.stats.failed += 1;
             Step::Done(None)
         }
@@ -690,9 +867,33 @@ fn insert_catalog_row(
     ctx: &CommitCtx<'_>,
     src_path: &Path,
     processed: &ProcessedImage,
+    publication: &mut Publication,
 ) -> CatalogStep {
     let mut result: Option<RowWrite> = None;
     let fresh = ctx.control.commit(&mut |events| {
+        // No stage means a reference or a pre-existing, crash-recovered copy.
+        // Confirm it still has the expected bytes after queueing, outside the DB lock.
+        if publication.photo.is_none() {
+            if let Err(error) =
+                core_raw::verify_file(Path::new(&processed.path), &processed.content_hash_hex)
+            {
+                result = Some(Err(error.into()));
+                return;
+            }
+        }
+        if publication.sidecar.is_none() {
+            let sc = core_library::sidecar::sidecar_path(&processed.path);
+            match core_library::sidecar::verified_copy(&sc, &processed.content_hash_hex) {
+                Ok(snapshot)
+                    if snapshot.as_ref().map(|(sc, _)| sc) == publication.metadata.as_ref() => {}
+                _ => {
+                    result = Some(Err(ImportError::Sidecar(
+                        "Destination metadata changed during import".into(),
+                    )));
+                    return;
+                }
+            }
+        }
         let guard = ctx.db.lock().expect("import: db mutex poisoned");
         result = Some(write_catalog_row(
             ctx,
@@ -700,6 +901,7 @@ fn insert_catalog_row(
             events,
             src_path,
             processed,
+            publication,
         ));
     });
     if !fresh {
@@ -721,60 +923,58 @@ fn write_catalog_row(
     events: &mut dyn SourceEvents,
     src_path: &Path,
     processed: &ProcessedImage,
+    publication: &mut Publication,
 ) -> RowWrite {
+    let tx = conn.unchecked_transaction()?;
+    let conn = &tx;
+    let conflict: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM images WHERE path=?1 AND content_hash<>?2)",
+        params![processed.path, &processed.content_hash[..]],
+        |r| r.get(0),
+    )?;
+    if conflict {
+        return Err(std::io::Error::other("Destination belongs to another catalog photo").into());
+    }
+    let (present,missing): (i64,i64) = conn.query_row(
+        "SELECT count(*) FILTER(WHERE status='present'),count(*) FILTER(WHERE status='missing') FROM images WHERE content_hash=?1",
+        params![&processed.content_hash[..]],|r| Ok((r.get(0)?,r.get(1)?)))?;
+    if present != 0 {
+        return Ok(None);
+    }
+    if missing > 1 {
+        return Err(std::io::Error::other(
+            "Multiple missing catalog entries match this photo. Relink explicitly.",
+        )
+        .into());
+    }
     let id = match relink_missing_image(conn, ctx.folder_id, ctx.imported_at, processed)? {
-        Some(id) => {
-            // The row's source identity just moved to new bytes/path; report it under the fence so
-            // the host drops any work keyed on the old path instead of passing its identity checks.
-            events.source_changed(id, &processed.content_hash_hex, &processed.path);
-            Some(id)
-        }
-        None => {
-            let id = insert_image(conn, ctx.folder_id, ctx.imported_at, processed)?;
-            if let Some(id) = id {
-                // A fresh row — and possibly a REUSED rowid: `images.id` has no AUTOINCREMENT, so
-                // after a delete the next insert can inherit a retired id whose gate entry is still
-                // `None`. Report the new identity under the same fence so the host registers it;
-                // without this, work for the reused id is refused as Stale until restart.
-                events.source_changed(id, &processed.content_hash_hex, &processed.path);
-            }
-            id
-        }
+        Some(id) => id,
+        None => match insert_image(conn, ctx.folder_id, ctx.imported_at, processed)? {
+            Some(id) => id,
+            None => return Ok(None),
+        },
     };
-    let Some(id) = id else { return Ok(None) };
     conn.execute(
         "UPDATE images SET import_session_id=?1 WHERE id=?2",
         params![ctx.session_id, id],
     )?;
-    // Restore edits/rating/keywords from a sidecar that travelled with the RAW (copied in
-    // `process_one_unlocked`, or in place for reference mode).
-    let _ = core_library::sidecar::hydrate_if_blank(conn, id, &processed.path);
+    // Only the atomic name claims happen under the commit fence. A transaction
+    // failure after publication leaves a complete file for a later verified retry.
+    publication.publish(&processed.path)?;
+    if let Some(sc) = &publication.metadata {
+        core_library::sidecar::hydrate_snapshot(conn, id, &processed.path, sc)
+            .map_err(|e| ImportError::Sidecar(e.to_string()))?;
+    }
+    let collection = ctx.options.apply(conn, id, ctx.collection.get())?;
     // The file indexed after all — drop any record of it failing, under both the source key (where
     // imports record) and the library copy's.
     let _ = core_library::clear_decode_failure(conn, &src_path.display().to_string());
     let _ = core_library::clear_decode_failure(conn, &processed.path);
-    // Read-back is best-effort: a failure only costs the live update.
-    Ok(Some((
-        id,
-        image_by_id(conn, id).ok().flatten().map(Box::new),
-    )))
-}
-
-/// Delete a library copy that will never be catalogued, together with the sidecar copied beside it.
-/// Leaving it behind puts a file in the library that no catalog row points at and that no rescan can
-/// adopt. Reference mode owns nothing — callers must never invoke this on the user's own file.
-fn remove_orphan_copy(path: &Path) {
-    if let Err(e) = std::fs::remove_file(path) {
-        tracing::warn!(
-            path = %path.display(),
-            error = %e,
-            "import: failed to remove an orphan library copy"
-        );
-    }
-    // The sidecar copied alongside it is just as orphaned.
-    let _ = std::fs::remove_file(core_library::sidecar::sidecar_path(
-        &path.display().to_string(),
-    ));
+    let row = image_by_id(conn, id)?.map(Box::new);
+    tx.commit()?;
+    ctx.collection.set(collection);
+    events.source_changed(id, &processed.content_hash_hex, &processed.path);
+    Ok(Some((id, row)))
 }
 
 /// Link each detected RAW+JPEG/HEIF group in `files` (one brief lock for the whole batch). Members
@@ -973,27 +1173,57 @@ fn record_source_failure(db: &Mutex<Db>, src_path: &Path, facts: &FailureFacts, 
     core_library::record_failure_facts(&guard.conn, None, src_path, facts, at).unwrap_or(false)
 }
 
-/// Reserve a destination path for `filename` inside `dir`, for this import run only.
-///
-/// Walks the same candidate sequence as [`unique_dest`] (`name`, `stem_1.ext`, `stem_2.ext`, …) but
-/// additionally skips names another file of the same run already claimed. Files are copied in
-/// parallel, so when two source folders hold the same filename NEITHER copy exists on disk yet when
-/// the other picks its name — `!exists()` alone would hand both threads the same destination and one
-/// copy would silently overwrite the other. The whole search runs under one lock so a name cannot be
-/// claimed between the existence check and the insert.
-fn claim_unique_dest(dir: &Path, filename: &str, claimed: &Mutex<HashSet<PathBuf>>) -> PathBuf {
-    let mut taken = claimed.lock().expect("import: claimed-dest mutex poisoned");
+/// Check the generated suffixes too. A publication that lost its transaction
+/// may have had a name collision. Never choose between two plausible copies.
+fn destination(
+    dir: &Path,
+    filename: &str,
+    expected: &[u8; 32],
+    size: u64,
+    claimed: &Mutex<HashSet<PathBuf>>,
+) -> std::io::Result<(PathBuf, bool)> {
     let path = Path::new(filename);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let mut existing = None;
     for n in 0.. {
         let cand = match n {
             0 => dir.join(filename),
             _ if ext.is_empty() => dir.join(format!("{stem}_{n}")),
             _ => dir.join(format!("{stem}_{n}.{ext}")),
         };
-        if !cand.exists() && taken.insert(cand.clone()) {
-            return cand;
+        match cand.symlink_metadata() {
+            Ok(m) => {
+                if m.is_file()
+                    && m.len() == size
+                    && hash_file(&cand)?.0 == *expected
+                    && existing.replace(cand).is_some()
+                {
+                    return Err(std::io::Error::other(
+                        "Multiple identical destinations. Choose a file to relink.",
+                    ));
+                }
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        if let Some(copy) = existing {
+            return Ok((copy, true));
+        }
+        let sc = core_library::sidecar::sidecar_path(&cand.display().to_string());
+        match sc.symlink_metadata() {
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        // File checks are advisory. persist_noclobber makes the final claim.
+        if claimed
+            .lock()
+            .expect("import: claim mutex poisoned")
+            .insert(cand.clone())
+        {
+            return Ok((cand, false));
         }
     }
     unreachable!()
@@ -1017,101 +1247,85 @@ fn process_one_unlocked(
     claimed: &Mutex<HashSet<PathBuf>>,
     preview_edge: Option<u32>,
 ) -> Result<Outcome, ImportError> {
+    let original = move_source::Stamp::read(src_path);
     let bytes = Arc::new(std::fs::read(src_path)?);
     let src_hash = content_hash(&bytes);
     if seen.contains(&src_hash) {
         return Ok(Outcome::Skip(src_hash)); // already in library (or imported this run)
     }
 
-    let (dest_path, src_to_trash) = match mode {
-        ImportMode::Reference => (src_path.to_path_buf(), None),
-        ImportMode::Copy | ImportMode::Move => {
-            // Resolve date folder, from the bytes we already hold.
-            let src = source_from_bytes(bytes.clone(), src_path);
-            // The metadata read doubles as the "can this build open the file at all?" probe. An
-            // unknown body bails out HERE, before the copy — otherwise every unsupported RAW left an
-            // orphan in `library/YYYY/YYYY-MM-DD/` that no catalog row ever pointed at. Any other
-            // metadata failure keeps the old behaviour (fall back to mtime for date routing).
-            let capture = match read_metadata(&src) {
-                Ok(m) => m.capture_date.unwrap_or_else(|| file_mtime_epoch(src_path)),
-                Err(e) if e.kind() == core_raw::FailureKind::Unsupported => {
-                    return Ok(Outcome::Unsupported(e))
-                }
-                Err(_) => file_mtime_epoch(src_path),
-            };
-            let dest_dir = library_root.join(date_subpath(capture));
-            std::fs::create_dir_all(&dest_dir)?;
-            let filename = src_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file.raw");
-
-            let primary = dest_dir.join(filename);
-            if primary.exists() {
-                let (dh, _) = hash_file(&primary)?;
-                if dh == src_hash {
-                    // Identical file already at destination — nothing to do.
-                    return Ok(Outcome::SkipSeen(src_hash));
-                }
-            }
-            let dest = claim_unique_dest(&dest_dir, filename, claimed);
-
-            // Write to a temp sibling, hash-verify, then ATOMIC rename into place. A crash mid-copy
-            // leaves an inert `*.part` file (not a supported RAW ext, so never enumerated/catalogued)
-            // rather than a truncated file sitting at the real destination name. The temp name is
-            // unique within the run because `dest` is.
-            let tmp = {
-                let mut t = dest.clone().into_os_string();
-                t.push(".part");
-                PathBuf::from(t)
-            };
-            std::fs::write(&tmp, bytes.as_slice())?;
-            let (vh, _) = hash_file(&tmp)?;
-            if vh != src_hash {
-                // Verification failed — remove the bad temp copy, preserve the source, fail.
-                let _ = std::fs::remove_file(&tmp);
-                return Err(ImportError::Io(std::io::Error::other(
-                    "destination hash mismatch after copy",
-                )));
-            }
-            std::fs::rename(&tmp, &dest)?;
-            // Bring along the source's sidecar (edit intent), if any, so the copy keeps its edits.
-            let src_sidecar = core_library::sidecar::sidecar_path(&src_path.display().to_string());
-            if src_sidecar.exists() {
-                let dest_sidecar = core_library::sidecar::sidecar_path(&dest.display().to_string());
-                let _ = std::fs::copy(&src_sidecar, &dest_sidecar);
-            }
-            let to_trash = if matches!(mode, ImportMode::Move) {
-                Some(src_path.to_path_buf())
-            } else {
-                None
-            };
-            (dest, to_trash)
-        }
-    };
-
-    // The destination is byte-identical to the source (verified above), so the buffer we already
-    // hold IS the destination's content — no second read, and `src_hash` stays its content hash.
-    let processed = match process_bytes(
-        &dest_path,
-        bytes,
+    // Decode metadata once at the source. In particular a file with no EXIF date
+    // must keep its source mtime, even when the copy was written on a different day.
+    let mut processed = match process_bytes(
+        src_path,
+        bytes.clone(),
         src_hash,
         thumbs,
         THUMB_SIZE,
         preview_edge,
     ) {
         Ok(p) => p,
-        Err(e) => {
-            // The copy exists but will never be catalogued. Reference mode owns nothing: never
-            // touch the user's own file.
-            if !matches!(mode, ImportMode::Reference) {
-                remove_orphan_copy(&dest_path);
-            }
-            return Err(e.into());
+        Err(core_library::LibError::Raw(e)) if e.kind() == core_raw::FailureKind::Unsupported => {
+            return Ok(Outcome::Unsupported(e))
         }
+        Err(e) => return Err(e.into()),
     };
+    let mut publication = Publication {
+        original,
+        ..Default::default()
+    };
+    let source_sidecar = core_library::sidecar::sidecar_path(&processed.path);
+    let incoming =
+        core_library::sidecar::verified_copy(&source_sidecar, &processed.content_hash_hex)
+            .map_err(|e| ImportError::Sidecar(e.to_string()))?;
+    publication.sidecar_hash = incoming
+        .as_ref()
+        .map(|(_, data)| core_raw::hex(&content_hash(data)));
+    let mut src_to_trash = None;
+    if !matches!(mode, ImportMode::Reference) {
+        let subdir = processed
+            .meta
+            .capture_date
+            .map(date_subpath)
+            .unwrap_or_else(|| "unknown/unknown".into());
+        let dest_dir = library_root.join(subdir);
+        std::fs::create_dir_all(&dest_dir)?;
+        let filename = &processed.original_filename;
+        let (dest, adopted) =
+            destination(&dest_dir, filename, &src_hash, bytes.len() as u64, claimed)?;
+        publication.adopted = adopted;
+        if !adopted {
+            publication.photo = Some(stage_bytes(&dest_dir, &bytes, &src_hash)?);
+        }
+        let target = core_library::sidecar::sidecar_path(&dest.display().to_string());
+        let previous = core_library::sidecar::verified_copy(&target, &processed.content_hash_hex)
+            .map_err(|e| ImportError::Sidecar(e.to_string()))?;
+        match (incoming, previous) {
+            (Some((_, a)), Some((_, b))) if a != b => {
+                return Err(ImportError::Sidecar(
+                    "Different edit copies exist at source and destination".into(),
+                ))
+            }
+            (Some((sc, data)), None) => {
+                publication.sidecar = Some(
+                    stage_bytes(&dest_dir, &data, &content_hash(&data))
+                        .map_err(|e| ImportError::Sidecar(e.to_string()))?,
+                );
+                publication.metadata = Some(sc);
+            }
+            (_, Some((sc, _))) => publication.metadata = Some(sc),
+            (None, None) => {}
+        }
+        processed.path = dest.display().to_string();
+        if matches!(mode, ImportMode::Move) {
+            src_to_trash = Some(src_path.to_path_buf());
+        }
+    } else {
+        publication.metadata = incoming.map(|(sc, _)| sc);
+    }
     Ok(Outcome::Ready {
         processed: Box::new(processed),
+        publication: Box::new(publication),
         src_hash,
         src_to_trash,
     })
@@ -1161,5 +1375,41 @@ mod tests {
             0,
             "nothing may be written into the library for a file we cannot open"
         );
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    #[test]
+    fn concurrent_publication_claims_one_name_and_leaves_third_party_files_alone() {
+        for other in [b"red".as_slice(), b"green"] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("photo.png");
+            let sentinel = root.path().join("photo.png.part");
+            std::fs::write(&sentinel, b"someone else").unwrap();
+            let ready = std::sync::Barrier::new(2);
+            let publish = |data: &[u8]| {
+                let photo = stage_bytes(root.path(), data, &content_hash(data)).unwrap();
+                ready.wait();
+                Publication {
+                    photo: Some(photo),
+                    ..Default::default()
+                }
+                .publish(path.to_str().unwrap())
+            };
+            std::thread::scope(|s| {
+                let a = s.spawn(|| publish(b"red"));
+                let b = publish(other);
+                assert_ne!(a.join().unwrap().is_ok(), b.is_ok());
+            });
+            assert!(matches!(
+                std::fs::read(&path).unwrap().as_slice(),
+                b"red" | b"green"
+            ));
+            assert_eq!(std::fs::read(sentinel).unwrap(), b"someone else");
+            assert!(stage_bytes(root.path(), b"broken", &content_hash(b"good")).is_err());
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+        }
     }
 }

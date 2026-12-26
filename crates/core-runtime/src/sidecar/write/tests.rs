@@ -10,16 +10,17 @@ pub struct Fix {
     dir: PathBuf,
     pub gate: PublicationGate,
     pub db: std::sync::Arc<Mutex<Db>>,
+    _workspace: tempfile::TempDir,
 }
 
 impl Fix {
     pub fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("darkroom-sidecar-write-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let workspace = tempfile::Builder::new().prefix(name).tempdir().unwrap();
+        let dir = workspace.path().to_path_buf();
         let catalog = Db::open(&dir.join("catalog.db")).unwrap();
         Self {
             dir,
+            _workspace: workspace,
             gate: PublicationGate::default(),
             db: std::sync::Arc::new(Mutex::new(catalog)),
         }
@@ -27,15 +28,17 @@ impl Fix {
 
     /// Re-open the same catalog file as a fresh handle: the app restart case, where nothing
     /// in-memory (queue, gate, worker) survives but the catalog and the disk do.
-    pub(crate) fn reopened(&self) -> Self {
+    pub(crate) fn reopened(self) -> Self {
+        drop(self.db);
         Self {
             dir: self.dir.clone(),
+            _workspace: self._workspace,
             gate: PublicationGate::default(),
             db: std::sync::Arc::new(Mutex::new(Db::open(&self.dir.join("catalog.db")).unwrap())),
         }
     }
 
-    /// Real file + `present` row on disk; `tag` is the content-hash byte. Returns the image id.
+    /// Real file + `present` row on disk; `tag` is the repeated file byte. Returns the image id.
     pub fn insert_image(&self, tag: u8, filename: &str) -> i64 {
         let path = self.dir.join(filename);
         std::fs::write(&path, vec![tag; 64]).unwrap();
@@ -45,7 +48,11 @@ impl Fix {
                 "INSERT INTO images(content_hash, file_size, path, original_filename,
                                     status, capture_date, imported_at)
                  VALUES (?1, 64, ?2, ?3, 'present', 1000, 0)",
-                params![vec![tag; 32], path.display().to_string(), filename],
+                params![
+                    &core_raw::content_hash(&[tag; 64])[..],
+                    path.display().to_string(),
+                    filename
+                ],
             )
             .unwrap();
         db.conn.last_insert_rowid()
@@ -61,7 +68,7 @@ impl Fix {
 
     fn key(&self, tag: u8, filename: &str) -> SourceKey {
         SourceKey {
-            hash: (0..32).map(|_| format!("{tag:02x}")).collect(),
+            hash: core_raw::hex(&core_raw::content_hash(&[tag; 64])),
             path: self.path(filename),
         }
     }
@@ -95,7 +102,7 @@ impl Fix {
             .conn
             .execute(
                 "UPDATE images SET content_hash = ?2 WHERE id = ?1",
-                params![id, vec![tag; 32]],
+                params![id, &core_raw::content_hash(&[tag; 64])[..]],
             )
             .unwrap();
     }
@@ -405,4 +412,64 @@ fn stale_publication_and_failed_staging_leave_no_temp() {
     .unwrap();
     assert!(matches!(outcome, SidecarOutcome::Failed(_)), "{outcome:?}");
     assert_no_publication(&f);
+}
+
+#[test]
+fn replacement_before_watcher_notification_never_receives_old_sidecar() {
+    let f = Fix::new("disk-replacement");
+    let id = f.insert_image(7, "shot.cr3");
+    let result = write_one(&f.gate, &f.db, id, &production_write, &|| {
+        std::fs::write(f.path("shot.cr3"), [8; 64]).unwrap()
+    })
+    .unwrap();
+    assert!(matches!(result, SidecarOutcome::Unavailable));
+    assert!(f.sidecar("shot.cr3").is_none());
+    assert_no_publication(&f);
+}
+
+#[test]
+fn second_worker_acknowledges_current_mirror_without_rewriting() {
+    let f = Fix::new("duplicate");
+    let id = f.insert_image(7, "photo.cr3");
+    f.set_stars(id, 5);
+    let first = write_one(&f.gate, &f.db, id, &production_write, &|| {}).unwrap();
+    assert!(matches!(first, SidecarOutcome::Written));
+    let path = core_library::sidecar::sidecar_path(&f.path("photo.cr3"));
+    let old = core_library::trash::FileIdentity::capture(&path).unwrap();
+    let next = write_one(&f.gate, &f.db, id, &|_| panic!("duplicate staging"), &|| {}).unwrap();
+    assert!(matches!(next, SidecarOutcome::Written));
+    assert!(old.matches(&path));
+}
+
+#[test]
+fn file_arriving_or_replaced_during_staging_is_preserved() {
+    for existing in [false, true] {
+        let f = Fix::new("sidecar-race");
+        let id = f.insert_image(7, "photo.cr3");
+        let path = core_library::sidecar::sidecar_path(&f.path("photo.cr3"));
+        if existing {
+            f.set_stars(id, 1);
+            let first = write_one(&f.gate, &f.db, id, &production_write, &|| {}).unwrap();
+            assert!(matches!(first, SidecarOutcome::Written));
+        }
+        f.set_stars(id, 5);
+        let incoming = br#"{"version":999,"develop":"future edits"}"#;
+        let outcome = write_one(&f.gate, &f.db, id, &production_write, &|| {
+            if existing {
+                std::fs::rename(&path, f.dir().join("previous")).unwrap();
+            }
+            std::fs::write(&path, incoming).unwrap();
+        })
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            SidecarOutcome::Retry | SidecarOutcome::Failed(_)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), incoming);
+        assert!(std::fs::read_dir(f.dir()).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
+    }
 }

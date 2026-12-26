@@ -420,6 +420,8 @@ const STATS = {
 };
 
 /** Per-image committed edit revision, as the real `edits.revision` column would report. */
+let nextExportBatch = 0;
+const exportBatches = new Set<number>();
 const mockEditRevisions = new Map<number, number>();
 
 const HANDLERS: Record<string, (p: Record<string, unknown>) => unknown> = {
@@ -552,6 +554,7 @@ const HANDLERS: Record<string, (p: Record<string, unknown>) => unknown> = {
           ],
         }
       : null,
+  locate_original: () => undefined,
   image_pair_unlink: () => undefined,
   dedup_scan: (p) =>
     String(p.category) === "byte" ? [DUP_GROUPS[0]] : DUP_GROUPS.slice(1, 3),
@@ -715,9 +718,13 @@ const HANDLERS: Record<string, (p: Record<string, unknown>) => unknown> = {
   collection_remove_images: (p) => ids(p.imageIds).length,
 
   // Develop
-  develop_get_edit: () => structuredClone(DEFAULT_PARAMS),
+  develop_get_edit: ({ forExport }) => {
+    if (forExport && window.__darkroomEditUnreadable) throw new Error("Unreadable edit");
+    return structuredClone(DEFAULT_PARAMS);
+  },
   // Returns the committed revision, incrementing per image like the real catalog.
   develop_set_edit: (p) => {
+    if (window.__darkroomRefuseEdits) throw new Error("Catalog write refused");
     const id = Number(p.imageId);
     const next = (mockEditRevisions.get(id) ?? 0) + 1;
     mockEditRevisions.set(id, next);
@@ -733,7 +740,22 @@ const HANDLERS: Record<string, (p: Record<string, unknown>) => unknown> = {
   develop_regen_thumb: () => Date.now(),
   thumb_prioritize: () => undefined,
   develop_session: () => undefined,
-  export_image: () => undefined,
+  begin_export_batch: () => {
+    exportBatches.add(++nextExportBatch);
+    return nextExportBatch;
+  },
+  end_export_batch: ({ batchId }) => {
+    exportBatches.delete(Number(batchId));
+  },
+  export_image: async ({ dest, batchId }) => {
+    await window.__darkroomBeforeExport?.(String(dest));
+    if (batchId != null && !exportBatches.has(Number(batchId))) {
+      throw new Error("Export cancelled");
+    }
+    if (dest === window.__darkroomExistingExport) {
+      throw new Error(`Cannot export to ${dest}. File already exists.`);
+    }
+  },
 
   // Presets + edit history (new)
   presets_list: () => [
@@ -1121,6 +1143,10 @@ declare global {
     __darkroomEmit?: (event: string, payload?: unknown) => void;
     /** Dev-only: make `develop_edit_status` report an unreadable stored edit. */
     __darkroomEditUnreadable?: boolean;
+    __darkroomRefuseEdits?: boolean;
+    /** Test one collision without touching a real destination. */
+    __darkroomExistingExport?: string;
+    __darkroomBeforeExport?: (dest: string) => Promise<void>;
   }
 }
 

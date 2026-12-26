@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useAppStore } from "../../store/app";
 import {
@@ -84,6 +84,8 @@ export default function ExportModal() {
   const targets = useAppStore((s) => s.exportTargets);
   const setTargets = useAppStore((s) => s.setExportTargets);
   const open_ = targets !== null;
+  const report = useAppStore((s) => s.exportReport);
+  const active = useRef<AbortController | null>(null);
 
   const [dir, setDir] = useState<string | null>(null);
   const [template, setTemplate] = useState("{original}");
@@ -93,6 +95,7 @@ export default function ExportModal() {
   const [presetSel, setPresetSel] = useState("");
   const [newName, setNewName] = useState("");
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState("");
 
   // Seed from localStorage each time the modal opens.
   useEffect(() => {
@@ -174,12 +177,19 @@ export default function ExportModal() {
   const canExport = !!dir && template.trim().length > 0 && !busy;
 
   const doExport = async () => {
-    if (!dir || !canExport) return;
+    if (!dir || !canExport || active.current) return;
+    active.current = new AbortController();
     setBusy(true);
+    setProgress("Preparing photos…");
     setPref(LS_DIR, dir);
     setPref(LS_LAST, JSON.stringify({ template, format, quality }));
-    await runExportBatch(targets, { dir, template, format, quality });
-    close();
+    try {
+      const results = await runExportBatch(targets, { dir, template, format, quality }, active.current.signal, setProgress);
+      if (results.every((r) => r.status === "written")) close();
+    } finally {
+      active.current = null;
+      setBusy(false);
+    }
   };
 
   return (
@@ -210,6 +220,26 @@ export default function ExportModal() {
             gap: 14,
           }}
         >
+          {busy && <div role="status" style={{ overflowWrap: "anywhere" }}>{progress}</div>}
+          {!busy && report.length > 0 && (
+            <details open>
+              <summary style={{ cursor: "pointer" }}>Last export results ({report.length})</summary>
+              <div style={{ overflowY: "auto", maxHeight: 150, fontSize: 12, overflowWrap: "anywhere" }}>
+                {report.map((r, i) => (
+                  <div key={i} style={{ padding: "8px 0", borderBottom: "1px solid var(--color-line)" }}>
+                    <div>{r.target.filename} · {r.format.toUpperCase()} · {r.status}</div>
+                    <div>{r.actual ?? r.intended}</div>
+                    {r.reason && <div style={{ color: "#e9ab89" }}>{r.reason}</div>}
+                    {r.status !== "written" && (
+                      <button onClick={() => setTargets([r.target])} style={{ marginTop: 6, cursor: "pointer" }}>
+                        Review retry with current edits
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
           {/* Destination */}
           <div>
             <div style={fieldLabel}>Destination folder</div>
@@ -395,8 +425,12 @@ export default function ExportModal() {
           }}
         >
           <button
-            onClick={close}
-            disabled={busy}
+            onClick={() => {
+              if (busy) {
+                setProgress("Stopping export…");
+                active.current?.abort();
+              } else close();
+            }}
             style={{
               border: "1px solid var(--color-line-2)",
               background: "var(--color-elev)",
@@ -404,10 +438,10 @@ export default function ExportModal() {
               borderRadius: "var(--radius-sm)",
               padding: "6px 14px",
               fontSize: 12,
-              cursor: busy ? "default" : "pointer",
+              cursor: "pointer",
             }}
           >
-            Cancel
+            {busy ? "Stop export" : "Cancel"}
           </button>
           <button
             onClick={doExport}

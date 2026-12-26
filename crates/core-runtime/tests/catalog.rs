@@ -40,8 +40,12 @@ fn copied_catalog_matches_library_queries_and_reopens() {
     let fixture = Fixture::new();
     let path = fixture.0.join("copied.db");
     let shared = open_database(&path).unwrap();
-    let adapter = CatalogAdapter::from_shared(shared.clone());
-    let db = core_db::Db::open(&path).unwrap();
+    let adapter = CatalogAdapter::from_shared(shared);
+    let conn = core_db::rusqlite::Connection::open_with_flags(
+        &path,
+        core_db::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
     for params in [
         QueryParams::default(),
         QueryParams {
@@ -55,28 +59,28 @@ fn copied_catalog_matches_library_queries_and_reopens() {
     ] {
         assert_eq!(
             adapter.query(&params).unwrap(),
-            core_library::query_images(&db.conn, &params).unwrap()
+            core_library::query_images(&conn, &params).unwrap()
         );
         assert_eq!(
             adapter.count(&params).unwrap(),
-            core_library::count_images(&db.conn, &params).unwrap()
+            core_library::count_images(&conn, &params).unwrap()
         );
     }
     assert_eq!(
         adapter.folders().unwrap(),
-        core_library::list_folders(&db.conn).unwrap()
+        core_library::list_folders(&conn).unwrap()
     );
     assert_eq!(
         adapter.dates().unwrap(),
-        core_library::date_tree(&db.conn).unwrap()
+        core_library::date_tree(&conn).unwrap()
     );
     for id in [-1, 1, 5, 999] {
         assert_eq!(
             adapter.image(id).unwrap(),
-            core_library::image_by_id(&db.conn, id).unwrap()
+            core_library::image_by_id(&conn, id).unwrap()
         );
     }
-    drop(db);
+    drop(conn);
     adapter.close().unwrap();
     assert_eq!(
         adapter.count(&QueryParams::default()),
@@ -102,7 +106,8 @@ fn edit_returns_stored_params_with_their_process_version() {
     );
     assert_eq!(adapter.edit(3).unwrap(), None);
     assert_eq!(adapter.edit(999).unwrap(), None);
-    let db = core_db::Db::open(&path).unwrap();
+    let (_, shared) = adapter.shared().unwrap();
+    let db = shared.lock().unwrap();
     core_library::set_edit(&db.conn, 3, 6, "{\"exposure\":1.0}", 200).unwrap();
     drop(db);
     assert_eq!(
@@ -147,7 +152,9 @@ fn open_classifies_errors_and_clears_previous_catalog() {
         .unwrap()
         .downcast_ref::<core_db::DbError>()
         .is_some());
-    assert!(missing.to_string().contains("sqlite:"));
+    // The writer must fail before SQLite creates any files.
+    assert!(missing.to_string().contains("io:"));
+    assert!(!missing_parent.exists());
 }
 
 // ---------- pre-upgrade backup on the production open path ----------
@@ -220,7 +227,20 @@ fn opening_a_v25_catalog_through_the_adapter_backs_it_up_before_migrating() {
         .unwrap();
     }
 
-    let shared = open_database(&path).unwrap();
+    // Race two independent open attempts, retaining both results until both have returned.
+    let ready = std::sync::Barrier::new(2);
+    let (a, b) = std::thread::scope(|scope| {
+        let open = || {
+            ready.wait();
+            open_database(&path)
+        };
+        let other = scope.spawn(open);
+        (open(), other.join().unwrap())
+    });
+    let shared = match (a, b) {
+        (Ok(db), Err(error)) | (Err(error), Ok(db)) if error.to_string().contains("in use") => db,
+        _ => panic!("expected exactly one owner before migration"),
+    };
 
     // The migrated catalog reached the current schema.
     {

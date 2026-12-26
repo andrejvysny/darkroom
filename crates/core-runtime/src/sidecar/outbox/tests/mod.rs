@@ -40,7 +40,7 @@ fn drain(
 /// The command's durable half: commit an edit plus its mirror intent.
 fn save(f: &Fix, id: i64) -> i64 {
     let db = f.db.lock().unwrap();
-    save_edit_with_intent(&db.conn, id, 7, PARAMS, core_library::now_epoch()).unwrap()
+    save_edit_with_intent(&db.conn, id, 6, PARAMS, core_library::now_epoch()).unwrap()
 }
 
 fn owed(f: &Fix) -> Vec<core_library::OutboxItem> {
@@ -94,7 +94,7 @@ fn a_saved_edit_is_mirrored_and_the_intent_settles() {
         Some(serde_json::from_str::<serde_json::Value>(PARAMS).unwrap()),
         "the sidecar carries the params the catalog just committed"
     );
-    assert_eq!(sidecar.process_version, Some(7));
+    assert_eq!(sidecar.process_version, Some(6));
     assert!(owed(&f).is_empty(), "the intent is gone once mirrored");
     assert!(no_temp_files(&f), "the staged temp was renamed away");
     assert_eq!(
@@ -165,6 +165,7 @@ fn a_renamed_source_requeues_the_intent_and_retries_now() {
             .conn
             .query_row("SELECT path FROM images WHERE id = ?1", [a], |r| r.get(0))
             .unwrap();
+        std::fs::rename(&old, old.replace("a.cr3", "b.cr3")).unwrap();
         db.conn
             .execute(
                 "UPDATE images SET path = ?2, original_filename = 'b.cr3' WHERE id = ?1",
@@ -359,3 +360,93 @@ fn stop_between_items_leaves_the_rest_queued() {
 /// The timing half of the suite; shares the helpers above via `use super::*;`.
 #[path = "scheduling.rs"]
 mod scheduling;
+
+#[test]
+fn malformed_edit_keeps_last_recovery_copy_and_backs_off_until_repaired() {
+    let f = Fix::new("recover-invalid-edit");
+    let id = f.insert_image(7, "photo.cr3");
+    let clock = FakeClock::new();
+    let first = save(&f, id);
+    assert_eq!(drain(&f, &production_write, &clock).mirrored, 1);
+    let path = f.dir().join("photo.cr3.json");
+    let before = std::fs::read(&path).unwrap();
+    let bad = {
+        let db = f.db.lock().unwrap();
+        core_library::set_rating(&db.conn, id, 4).unwrap();
+        save_edit_with_intent(&db.conn, id, 6, "{broken", core_library::now_epoch()).unwrap()
+    };
+    let failed = drain(&f, &production_write, &clock);
+    assert_eq!(failed.mirrored, 0);
+    assert!(failed.last_error.is_some());
+    assert_eq!(row(&f, id).attempts, 1);
+    assert_eq!(drain(&f, &production_write, &clock).attempted, 0);
+    assert_eq!(
+        mirrored_revision(&f.db.lock().unwrap().conn, id).unwrap(),
+        Some((bad, first))
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let f = f.reopened();
+    let repaired = save(&f, id);
+    assert_eq!(drain(&f, &production_write, &clock).mirrored, 1);
+    assert_eq!(
+        mirrored_revision(&f.db.lock().unwrap().conn, id).unwrap(),
+        Some((repaired, repaired))
+    );
+    assert_eq!(f.sidecar("photo.cr3").unwrap().rating.stars, 4);
+}
+
+#[test]
+fn rapid_edits_offline_restart_then_one_mirror_rebuilds_an_independent_catalog() {
+    let f = Fix::new("outbox-offline-rebuild");
+    let id = f.insert_image(7, "photo.cr3");
+    let clock = FakeClock::new();
+    save(&f, id);
+    assert_eq!(drain(&f, &production_write, &clock).mirrored, 1);
+    let path = f.dir().join("photo.cr3");
+    let side = f.dir().join("photo.cr3.json");
+    let before = std::fs::read(&side).unwrap();
+    let offline = f.dir().join("offline");
+    std::fs::rename(&path, &offline).unwrap();
+    let latest = {
+        let db = f.db.lock().unwrap();
+        for n in 1..=4 {
+            save_edit_with_intent(&db.conn, id, 6, &format!(r#"{{"exposure":{n}}}"#), 10).unwrap();
+        }
+        core_library::set_rating(&db.conn, id, 5).unwrap();
+        core_library::keywords::add_keyword_to_image(&db.conn, id, "night").unwrap();
+        save_edit_with_intent(&db.conn, id, 6, r#"{"exposure":1.75}"#, 10).unwrap()
+    };
+    assert_eq!(owed(&f).len(), 1);
+    assert_eq!(drain(&f, &production_write, &clock).kept, 1);
+    assert_eq!(std::fs::read(&side).unwrap(), before);
+    let f = f.reopened();
+    assert_eq!(row(&f, id).edit_revision, latest);
+    // A replacement under the old path must never receive this edit.
+    std::fs::write(&path, [8_u8; 64]).unwrap();
+    reset_outbox_schedule(&f.db.lock().unwrap().conn, None).unwrap();
+    assert_eq!(drain(&f, &production_write, &clock).kept, 1);
+    assert_eq!(std::fs::read(&side).unwrap(), before);
+    std::fs::rename(&path, f.dir().join("replacement")).unwrap();
+    std::fs::rename(&offline, &path).unwrap();
+    reset_outbox_schedule(&f.db.lock().unwrap().conn, Some(id)).unwrap();
+    let report = drain(&f, &production_write, &clock);
+    assert_eq!((report.attempted, report.mirrored), (1, 1));
+    assert!(owed(&f).is_empty());
+    assert_eq!(
+        mirrored_revision(&f.db.lock().unwrap().conn, id).unwrap(),
+        Some((latest, latest))
+    );
+    let fresh = core_db::Db::open(&f.dir().join("rebuilt.db")).unwrap();
+    fresh.conn.execute("INSERT INTO images(id,content_hash,file_size,path,original_filename,status,imported_at) VALUES(99,?1,64,?2,'photo.cr3','present',0)",core_db::rusqlite::params![&core_raw::content_hash(&[7;64])[..],path.to_str().unwrap()]).unwrap();
+    assert_eq!(
+        core_library::sidecar::rebuild_from_sidecars(&fresh.conn).unwrap(),
+        1
+    );
+    let rebuilt = core_library::sidecar::gather(&fresh.conn, 99)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rebuilt.rating.stars, 5);
+    assert_eq!(rebuilt.keywords, ["night"]);
+    assert_eq!(rebuilt.develop.unwrap()["exposure"], 1.75);
+    assert!(no_temp_files(&f));
+}

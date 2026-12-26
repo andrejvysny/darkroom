@@ -358,3 +358,35 @@ fn default_selection_comes_from_the_listing_result_not_the_empty_listing_frame()
     h.settle(&listed);
     assert_eq!(h.ui.import.selected_count(), 2);
 }
+
+#[test]
+fn move_needs_fresh_explicit_review_and_resets_after_close() {
+    let mut h = Harness::new();
+    let mut v = view(pair_files(), 1);
+    v.library_root = Some("/lib".into());
+    h.settle(&v);
+    h.ui.import.mode = ImportMode::Move;
+    h.settle(&v);
+    assert!(commits(&h.click_import(&v)).is_empty());
+    v.destination = Some("/other".into());
+    h.settle(&v);
+    assert_eq!(h.ui.import.mode, ImportMode::Reference);
+    h.ui.import.mode = ImportMode::Move;
+    h.settle(&v);
+    assert!(commits(&h.click_import(&v)).is_empty());
+    h.settle(&v);
+    let requests = h.click_import(&v);
+    let plans = commits(&requests);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].mode, ImportMode::Move);
+    assert_eq!(
+        plans[0].destination.as_deref(),
+        Some(std::path::Path::new("/other"))
+    );
+    h.ui.import.mode = ImportMode::Move;
+    v.open = false;
+    h.settle(&v);
+    v.open = true;
+    h.settle(&v);
+    assert_eq!(h.ui.import.mode, ImportMode::Reference);
+}

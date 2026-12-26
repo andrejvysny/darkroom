@@ -199,6 +199,12 @@ export function scopeFromParams(p: QueryParams): ScanScope | null {
   return any ? scope : null;
 }
 
+export function locateOriginal(row: ImageRow, selected: string): Promise<void> {
+  return invoke<void>("locate_original", {
+    imageId: row.id, source: [row.path, row.contentHash], selected,
+  });
+}
+
 export type ImageRow = {
   id: number;
   contentHash: string;
@@ -384,6 +390,7 @@ export function appDefaultLibrary(): Promise<string | null> {
 export type ImportMode = "copy" | "move" | "reference";
 
 export type ImportStats = {
+  failures: string[];
   sessionId: number;
   total: number;
   added: number;
@@ -880,6 +887,7 @@ export type RejectSummary = {
 };
 
 export type RejectDeleteResult = {
+  errors?: string[];
   /** Files trashed and rows removed (images + companions). */
   trashed: number;
   /** Files that could not be trashed; their catalog rows were kept. */
@@ -1313,8 +1321,8 @@ export const DEFAULT_PARAMS: DevelopParams = {
   denoise: { enabled: false, amount: 50 },
 };
 
-export function developGetEdit(imageId: number): Promise<DevelopParams> {
-  return invoke<DevelopParams>("develop_get_edit", { imageId });
+export function developGetEdit(imageId: number, forExport = false): Promise<DevelopParams> {
+  return invoke<DevelopParams>("develop_get_edit", { imageId, forExport });
 }
 
 /** `true` when the image's stored develop edit no longer parses — the sliders below it are defaults,
@@ -1493,12 +1501,22 @@ export function imageSources(imageId: number): Promise<MergeSources | null> {
   return invoke<MergeSources | null>("image_sources", { imageId });
 }
 
+export function beginExportBatch(): Promise<number> {
+  return invoke<number>("begin_export_batch", {});
+}
+
+export function endExportBatch(batchId: number): Promise<void> {
+  return invoke<void>("end_export_batch", { batchId });
+}
+
 export function exportImage(
   imageId: number,
   params: DevelopParams,
   format: "png" | "jpeg",
   dest: string,
   quality?: number,
+  expectedSource?: [string, string],
+  batchId?: number,
 ): Promise<void> {
   return invoke<void>("export_image", {
     imageId,
@@ -1506,6 +1524,8 @@ export function exportImage(
     format,
     dest,
     quality,
+    expectedSource,
+    batchId,
   });
 }
 

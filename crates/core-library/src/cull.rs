@@ -54,6 +54,7 @@ pub fn set_rating_many(
         )?;
         for &id in image_ids {
             stmt.execute(params![id, s])?;
+            crate::outbox::queue_metadata(&tx, id)?;
         }
     }
     tx.commit()?;
@@ -71,6 +72,7 @@ pub fn set_flag_many(conn: &mut Connection, image_ids: &[i64], flag: &str) -> Re
         )?;
         for &id in image_ids {
             stmt.execute(params![id, f])?;
+            crate::outbox::queue_metadata(&tx, id)?;
         }
     }
     tx.commit()?;
@@ -91,6 +93,7 @@ pub fn set_label_many(
         )?;
         for &id in image_ids {
             stmt.execute(params![id, label])?;
+            crate::outbox::queue_metadata(&tx, id)?;
         }
     }
     tx.commit()?;

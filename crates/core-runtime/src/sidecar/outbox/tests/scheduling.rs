@@ -32,7 +32,7 @@ fn an_intent_left_by_the_previous_run_is_written_on_the_next_one() {
     .unwrap();
     assert_eq!(report.mirrored, 1, "{report:?}");
     assert!(
-        f.sidecar("a.cr3").is_some(),
+        reopened.sidecar("a.cr3").is_some(),
         "the restart wrote the sidecar"
     );
     assert!(owed(&reopened).is_empty());

@@ -371,3 +371,131 @@ fn upgrading_a_v26_catalog_snapshots_it_and_marks_queued_rows_due() {
         .unwrap();
     assert_eq!((next, attempts), (0, 4), "existing intents are due now");
 }
+
+#[test]
+fn restored_v25_keeps_the_pair_and_metadata_separate_from_a_later_unmirrored_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let id = create_v25_catalog(&path);
+    let old = Connection::open(&path).unwrap();
+    old.execute(
+        "INSERT INTO images(content_hash,file_size,path,original_filename,status,imported_at)
+         VALUES (?1,1,'/lib/folder/shot.jpg','shot.jpg','present',0)",
+        [vec![0xcdu8; 32]],
+    )
+    .unwrap();
+    let companion = old.last_insert_rowid();
+    old.execute(
+        "INSERT INTO image_pairs(secondary_image_id,primary_image_id,created_at) VALUES(?1,?2,0)",
+        [companion, id],
+    )
+    .unwrap();
+    old.execute(
+        "INSERT INTO ratings_flags(image_id,stars,flag) VALUES(?1,4,'pick')",
+        [id],
+    )
+    .unwrap();
+    old.execute("INSERT INTO keywords(name) VALUES('dawn')", [])
+        .unwrap();
+    old.execute(
+        "INSERT INTO image_keywords(image_id,keyword_id) VALUES(?1,?2)",
+        [id, old.last_insert_rowid()],
+    )
+    .unwrap();
+    drop(old);
+
+    let (db, snapshot) = Db::open_with_upgrade_backup(&path, &dir.path().join("backups")).unwrap();
+    db.conn.execute_batch(
+        r#"BEGIN;
+           UPDATE edits SET revision=1, params='{"exposure":2.5}',updated_at=200;
+           INSERT INTO sidecar_outbox(image_id,edit_revision,content_hash,path,enqueued_at)
+           SELECT i.id,e.revision,i.content_hash,i.path,e.updated_at FROM images i JOIN edits e ON e.image_id=i.id;
+           COMMIT;"#
+    ).unwrap();
+    let current = backup::backup_now(&db.conn, &dir.path().join("backups"), 1).unwrap();
+    drop(db);
+
+    let restore = tempfile::tempdir().unwrap();
+    let previous = restore.path().join("catalog.db");
+    std::fs::copy(snapshot.unwrap(), &previous).unwrap();
+    let old = Connection::open_with_flags(
+        &previous,
+        core_db::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    assert_eq!(user_version(&old), 25);
+    assert!(!table_exists(&old, "sidecar_outbox"));
+    assert_eq!(
+        old.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+    assert!(!old
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .exists([])
+        .unwrap());
+    assert!(old
+        .prepare(
+            "SELECT 1 FROM image_pairs p
+         JOIN images i ON i.id=p.primary_image_id JOIN images j ON j.id=p.secondary_image_id
+         JOIN ratings_flags r ON r.image_id=i.id JOIN image_keywords k ON k.image_id=i.id
+         JOIN keywords w ON w.id=k.keyword_id JOIN edits e ON e.image_id=i.id
+         WHERE i.content_hash=?1 AND j.content_hash=?2 AND r.stars=4 AND r.flag='pick'
+         AND w.name='dawn' AND e.params=?3 AND e.process_version=5"
+        )
+        .unwrap()
+        .exists(params![
+            vec![0xabu8; 32],
+            vec![0xcdu8; 32],
+            r#"{"exposure":1.5}"#
+        ])
+        .unwrap());
+    let retained =
+        Connection::open_with_flags(current, core_db::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    assert_eq!(user_version(&retained), 27);
+    assert!(retained
+        .prepare(
+            "SELECT 1 FROM edits e JOIN sidecar_outbox o ON o.image_id=e.image_id
+         WHERE e.image_id=?1 AND e.params=?2 AND e.revision=1 AND e.mirrored_revision=0
+         AND o.edit_revision=e.revision AND o.content_hash=?3"
+        )
+        .unwrap()
+        .exists(params![id, r#"{"exposure":2.5}"#, vec![0xabu8; 32]])
+        .unwrap());
+}
+
+#[test]
+fn migration_error_after_alter_table_rolls_back_and_leaves_the_recovery_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let backups = dir.path().join("backups");
+    create_v25_catalog(&path);
+    // Force 026 to fail after adding the two columns, inside the migration transaction.
+    Connection::open(&path)
+        .unwrap()
+        .execute("CREATE TABLE sidecar_outbox(conflict INTEGER)", [])
+        .unwrap();
+    assert!(matches!(
+        Db::open_with_upgrade_backup(&path, &backups),
+        Err(DbError::Migration(_))
+    ));
+    let copies: Vec<_> = std::fs::read_dir(backups)
+        .unwrap()
+        .map(|p| p.unwrap().path())
+        .collect();
+    assert_eq!(copies.len(), 1);
+    for file in [&path, &copies[0]] {
+        let c =
+            Connection::open_with_flags(file, core_db::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        assert_eq!(user_version(&c), 25);
+        assert!(!column_exists(&c, "edits", "revision"));
+        assert_eq!(
+            c.query_row("SELECT params FROM edits", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            r#"{"exposure":1.5}"#
+        );
+    }
+}

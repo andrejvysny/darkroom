@@ -29,7 +29,7 @@ impl Fix {
         }
     }
 
-    /// Real file + present row (tag = content-hash byte); returns the image id.
+    /// Real file + present row (tag = repeated file byte); returns the image id.
     fn insert_file(&self, tag: u8, filename: &str) -> i64 {
         let path = self.dir.join(filename);
         std::fs::write(&path, vec![tag; 64]).unwrap();
@@ -39,7 +39,11 @@ impl Fix {
                 "INSERT INTO images(content_hash, file_size, path, original_filename,
                                     status, capture_date, imported_at)
                  VALUES (?1, 64, ?2, ?3, 'present', 1000, 0)",
-                core_db::rusqlite::params![vec![tag; 32], path.display().to_string(), filename],
+                core_db::rusqlite::params![
+                    &core_raw::content_hash(&[tag; 64])[..],
+                    path.display().to_string(),
+                    filename
+                ],
             )
             .unwrap();
         db.conn.last_insert_rowid()
@@ -67,7 +71,7 @@ fn fs_remover() -> impl Fn(&Path) -> bool {
 
 fn key_for(tag: u8, path: &str) -> SourceKey {
     SourceKey {
-        hash: (0..32).map(|_| format!("{tag:02x}")).collect(),
+        hash: core_raw::hex(&core_raw::content_hash(&[tag; 64])),
         path: path.to_string(),
     }
 }
@@ -174,7 +178,7 @@ fn publish_finalizes_and_filters_orphan_thumbs() {
     assert_eq!(f.row_count(shared_keeper), 1);
     assert_eq!(
         orphans,
-        vec![(0..32).map(|_| "04".to_string()).collect::<String>()],
+        vec![core_raw::hex(&core_raw::content_hash(&[4; 64]))],
         "only the hash with no present row left is orphaned"
     );
     assert_eq!(

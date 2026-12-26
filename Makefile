@@ -1,8 +1,12 @@
-.PHONY: init dev build run
+.PHONY: init dev dev-legacy build run
 
-# Catalog opened by dev/run (path to catalog.db). Default = same catalog the Tauri app uses.
-# Override: make dev CATALOG=/path/to/catalog.db
-CATALOG ?= $(HOME)/Library/Application Support/com.andrejvysny.darkroom/catalog.db
+# Native and legacy QA runs get independent trees under target/darkroom-dev.
+# An explicit CATALOG opts into an ordinary library, with its normal migration and file writes.
+ifeq ($(strip $(CATALOG)),)
+CATALOG_ARGS = --dev-workspace "$(CURDIR)"
+else
+CATALOG_ARGS = --catalog "$(CATALOG)"
+endif
 
 # Install deps: libheif (HEIF decode, macOS/Linux), npm packages, pinned Rust toolchain + crates.
 # macOS: stage dylibs into src-tauri/frameworks (tauri-build validates them at compile time).
@@ -21,7 +25,11 @@ init:
 
 # Dev: native Rust UI app (apps/darkroom, egui/wgpu), debug build, with catalog.
 dev:
-	cargo run -p darkroom-native -- --catalog "$(CATALOG)"
+	cargo run -p darkroom-native -- $(CATALOG_ARGS)
+
+# Debug Tauri with a distinct bundle identifier and a preflighted QA data directory.
+dev-legacy:
+	DARKROOM_QA_WORKSPACE="$(CURDIR)" npm run tauri dev -- --config '{"identifier":"com.andrejvysny.darkroom.qa"}'
 
 # Release binary -> target/release/darkroom-native
 build:
@@ -29,4 +37,4 @@ build:
 
 # Run the binary produced by `make build`, with catalog.
 run:
-	./target/release/darkroom-native --catalog "$(CATALOG)"
+	./target/release/darkroom-native $(CATALOG_ARGS)

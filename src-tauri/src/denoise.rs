@@ -140,14 +140,15 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, image_id: i64, amount: f32) -> Resu
         Some(pair) => pair,
         None => {
             emit_phase(app, "decode");
-            let path = {
+            let source = {
                 let db = st.db.lock().map_err(|e| e.to_string())?;
                 core_library::image_by_id(&db.conn, image_id)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "image not found".to_string())?
-                    .path
             };
-            let src = core_raw::source_from_path(Path::new(&path)).map_err(|e| e.to_string())?;
+            let path = source.path;
+            let src = core_raw::source_from_verified_path(Path::new(&path), &source.content_hash)
+                .map_err(|e| e.to_string())?;
             if st.workers.is_stopping() || st.denoise_cancel.load(Ordering::SeqCst) {
                 return Err("cancelled".into());
             }

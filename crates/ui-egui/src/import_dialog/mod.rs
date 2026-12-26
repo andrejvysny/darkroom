@@ -10,7 +10,7 @@ mod toasts;
 pub use state::ImportUi;
 
 use crate::{icons::Icon, theme, widgets, ThumbSource};
-use core_app::import::{ImportPhase, ImportRequest, ImportView};
+use core_app::import::{ImportMode, ImportPhase, ImportRequest, ImportView};
 use core_app::state::ApplicationSnapshot;
 use core_app::workflow::Command;
 use egui::{RichText, Ui};
@@ -36,12 +36,44 @@ pub(crate) fn show(
     if view.open {
         ui_state.sync(view);
         let modal = egui::Modal::new(egui::Id::unique(IMPORT_DIALOG_ID)).show(ctx, |ui| {
-            body(ui, snapshot, view, thumbs, ui_state, requests);
+            if let Some(review) = ui_state.move_review.take() {
+                if ui_state.plan(view).as_ref()!=Some(&review) {
+                    ui_state.cancel_move();
+                    return;
+                }
+                ui.set_width(440.0);
+                ui.heading(format!("Move {} files?", review.selected.len()));
+                if let Some(dest) = &review.destination {
+                    ui.label(format!("Destination  {}", dest.display()));
+                }
+                ui.label("Verified originals may go to Trash after import. Unsupported storage or incomplete checks keep originals in place.");
+                ui.separator();
+                ui.horizontal(|ui|{
+                    if ui.button("Cancel move").clicked() {
+                        ui_state.cancel_move();
+                    } else {
+                        ui.add_space(100.0);
+                        let confirm=ui.button("Move and trash originals");
+                        ui_state.import_button=Some(confirm.rect);
+                        ui_state.import_enabled=true;
+                        if confirm.clicked() {
+                            ui_state.cancel_move();
+                            requests.push(ImportRequest::Commit(Box::new(review)));
+                        } else {
+                            ui_state.move_review=Some(review);
+                        }
+                    }
+                });
+            } else {
+                body(ui, snapshot, view, thumbs, ui_state, requests);
+            }
         });
         if modal.should_close() {
+            ui_state.cancel_move();
             requests.push(ImportRequest::Close);
         }
     } else {
+        ui_state.cancel_move();
         ui_state.laid_out_rows = 0;
     }
     if !view.open {
@@ -221,7 +253,11 @@ fn footer(ui: &mut Ui, view: &ImportView, state: &mut ImportUi, requests: &mut V
                 if ui.button("Cancel").clicked() {
                     requests.push(ImportRequest::Close);
                 }
-                let label = format!("Import {} photos", state.selected_count());
+                let label = if state.mode == ImportMode::Move {
+                    "Review move…".into()
+                } else {
+                    format!("Import {} photos", state.selected_count())
+                };
                 let button =
                     egui::Button::new(RichText::new(label).color(theme::STAGE)).fill(theme::ACCENT);
                 let response = ui.add_enabled(blocker.is_none(), button);
@@ -229,7 +265,11 @@ fn footer(ui: &mut Ui, view: &ImportView, state: &mut ImportUi, requests: &mut V
                 state.import_enabled = blocker.is_none();
                 if response.clicked() {
                     if let Some(plan) = state.plan(view) {
-                        requests.push(ImportRequest::Commit(Box::new(plan)));
+                        if plan.mode == ImportMode::Move {
+                            state.move_review = Some(plan);
+                        } else {
+                            requests.push(ImportRequest::Commit(Box::new(plan)));
+                        }
                     }
                 }
                 if let Some(why) = blocker {

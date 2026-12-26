@@ -9,10 +9,10 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 
-use core_app::export::ExportFormat;
+use core_app::export::{ExportFormat, ExportResult, ExportStatus};
 use core_model::identity::ImageId;
 use core_model::DevelopParams;
 
@@ -22,10 +22,21 @@ mod render;
 pub use render::ExportDeps;
 
 /// One photo of a job with its already de-duplicated output file name.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ExportItem {
     pub image: ImageId,
     pub file_name: String,
+    pub expected: Option<core_runtime::publication::SourceKey>,
+    pub frozen: Option<Result<FrozenInput, String>>,
+}
+
+/// Captured together under one catalog lock. Interpretation and all pixel work
+/// remain on the worker. A missing edit is distinct from a failed read.
+#[derive(Clone, Debug)]
+pub struct FrozenInput {
+    generation: u64,
+    source: core_runtime::publication::SourceKey,
+    stored: Option<(String, i64, i64)>, // raw document, process version, catalog revision
 }
 
 #[derive(Clone, Debug)]
@@ -56,7 +67,7 @@ pub enum ExportEvent {
     Finished {
         done: usize,
         failed: usize,
-        first_error: Option<String>,
+        report: Vec<ExportResult>,
         dir: PathBuf,
     },
 }
@@ -66,53 +77,72 @@ pub type ExportBody =
     dyn Fn(&ExportJob, &ExportItem, &AtomicBool) -> Result<Outcome, String> + Send + Sync + 'static;
 
 pub struct ExportWorker {
-    jobs: Option<Sender<ExportJob>>,
+    catalog: Option<Arc<core_runtime::catalog::CatalogAdapter>>,
+    jobs: Option<Sender<(ExportJob, Arc<AtomicBool>)>>,
     events: Receiver<ExportEvent>,
-    cancel: Arc<AtomicBool>,
+    pending: Mutex<Vec<Weak<AtomicBool>>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ExportWorker {
     pub fn production(deps: ExportDeps, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
+        let catalog = Arc::clone(&deps.catalog);
         let body: Arc<ExportBody> =
             Arc::new(move |job, item, cancel| render::export_one(&deps, job, item, cancel));
-        Self::start(body, wake)
+        let mut worker = Self::start(body, wake)?;
+        worker.catalog = Some(catalog);
+        Ok(worker)
     }
 
     pub fn start(body: Arc<ExportBody>, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
-        let (jobs, job_rx) = mpsc::channel::<ExportJob>();
+        let (jobs, job_rx) = mpsc::channel::<(ExportJob, Arc<AtomicBool>)>();
         let (tx, events) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = Arc::clone(&cancel);
         let thread = std::thread::Builder::new()
             .name("export".into())
             .spawn(move || {
-                for job in job_rx {
-                    worker_cancel.store(false, Ordering::SeqCst);
+                for (job, worker_cancel) in job_rx {
                     run_job(&job, &*body, &worker_cancel, &tx, &*wake);
                 }
             })
             .map_err(|error| format!("could not start the export worker: {error}"))?;
         Ok(Self {
+            catalog: None,
             jobs: Some(jobs),
             events,
-            cancel,
+            pending: Mutex::default(),
             thread: Some(thread),
         })
     }
 
     /// Queue a job. The host starts one at a time (its view is `Running` until `Finished`).
-    pub fn start_job(&self, job: ExportJob) -> Result<(), String> {
+    pub fn start_job(&self, mut job: ExportJob) -> Result<(), String> {
+        if let Some(catalog) = &self.catalog {
+            render::freeze(catalog, &mut job)?;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Register before enqueue. A stop that races dequeue must remain latched.
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.retain(|job| job.strong_count() > 0);
+        pending.push(Arc::downgrade(&cancel));
         self.jobs
             .as_ref()
             .ok_or_else(|| "the export worker has stopped".to_owned())?
-            .send(job)
+            .send((job, cancel))
             .map_err(|_| "the export worker has stopped".to_owned())
     }
 
     /// Skip every photo not yet started and stop the running one at its next stage boundary.
     pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::SeqCst);
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for job in pending.drain(..).filter_map(|weak| weak.upgrade()) {
+            job.store(true, Ordering::SeqCst);
+        }
     }
 
     pub fn drain(&self) -> Vec<ExportEvent> {
@@ -120,7 +150,7 @@ impl ExportWorker {
     }
 
     pub fn shutdown(&mut self) -> Result<(), String> {
-        self.cancel.store(true, Ordering::SeqCst);
+        self.cancel();
         self.jobs = None;
         match self.thread.take().map(JoinHandle::join) {
             Some(Err(_)) => Err("the export worker thread panicked".into()),
@@ -146,8 +176,18 @@ fn run_job(
 ) {
     let total = job.items.len();
     let (mut done, mut failed) = (0, 0);
-    let mut first_error = None;
-    for item in &job.items {
+    let mut report: Vec<_> = job
+        .items
+        .iter()
+        .map(|item| ExportResult {
+            image: item.image,
+            source: item.expected.as_ref().map(|k| k.path.clone()),
+            intended: job.dir.join(&item.file_name),
+            format: job.format,
+            status: ExportStatus::NotStarted,
+        })
+        .collect();
+    for (item, result) in job.items.iter().zip(&mut report) {
         if cancel.load(Ordering::SeqCst) {
             break;
         }
@@ -160,11 +200,17 @@ fn run_job(
                     ))
                 });
         match outcome {
-            Ok(Outcome::Written) => done += 1,
-            Ok(Outcome::Cancelled) => break,
+            Ok(Outcome::Written) => {
+                done += 1;
+                result.status = ExportStatus::Written(result.intended.clone());
+            }
+            Ok(Outcome::Cancelled) => {
+                result.status = ExportStatus::Cancelled;
+                break;
+            }
             Err(error) => {
                 failed += 1;
-                first_error.get_or_insert(error);
+                result.status = ExportStatus::Failed(error);
             }
         }
         if tx
@@ -182,7 +228,7 @@ fn run_job(
     let _ = tx.send(ExportEvent::Finished {
         done,
         failed,
-        first_error,
+        report,
         dir: job.dir.clone(),
     });
     wake();

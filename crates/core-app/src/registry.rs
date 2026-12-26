@@ -14,6 +14,7 @@ pub enum ActionId {
     Redo,
     /// Develop edits (discrete and gesture) and their saves.
     Edit,
+    RetrySave,
     DiscardUnsavedEdits,
     SetCull,
     LoadKeywords,
@@ -163,6 +164,14 @@ pub static ACTIONS: &[ActionDescriptor] = &[
         menu: None,
         route: ActionId::Edit,
         enabled: EnabledRequirement::Editable,
+    },
+    ActionDescriptor {
+        id: "retry_save",
+        label: "Retry Save",
+        shortcut: None,
+        menu: None,
+        route: ActionId::RetrySave,
+        enabled: EnabledRequirement::CatalogReady,
     },
     ActionDescriptor {
         id: "discard_unsaved_edits",

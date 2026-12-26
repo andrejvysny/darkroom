@@ -37,7 +37,7 @@ impl SizedPayload for PreparedImage {
 /// stages it completed (the rest stay 0).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageTimings {
-    /// `core_raw::source_from_path`.
+    /// `core_raw::source_from_verified_path`.
     pub read_ms: u32,
     /// `core_raw::develop_linear`.
     pub develop_ms: u32,
@@ -87,6 +87,7 @@ pub(crate) struct HistogramJob<V = PreparedImage> {
 /// front of `order` is least recent; `get` refreshes. Callers run [`Self::make_room`] BEFORE the
 /// expensive prepare. Generic over the payload so unit tests need no GPU.
 pub(crate) struct PreparedCache<V = PreparedImage> {
+    pub(crate) verified: core_raw::WarmSource,
     pub(super) entries: HashMap<SourceKey, Arc<V>>,
     order: Vec<SourceKey>,
     pub(super) budget_bytes: u64,
@@ -118,6 +119,7 @@ impl<V> PreparedCache<V> {
 
     pub(crate) fn with_limits(budget_bytes: u64, max_entries: usize) -> Self {
         Self {
+            verified: core_raw::WarmSource::default(),
             entries: HashMap::new(),
             order: Vec::new(),
             budget_bytes,

@@ -294,7 +294,7 @@ fn move_import_trashes_sources_after_catalog() {
     let libdir = tempfile::tempdir().unwrap();
     let thumbdir = tempfile::tempdir().unwrap();
     let thumbs = ThumbCache::new(thumbdir.path()).unwrap();
-    let db = Mutex::new(Db::open_in_memory().unwrap());
+    let db = Mutex::new(Db::open(&thumbdir.path().join("test.db")).unwrap());
 
     let stats = import(
         &db,

@@ -37,6 +37,8 @@ pub const NOT_YET: &str = "Not in the native app yet";
 
 /// Transient Library input state (never authoritative catalog state).
 pub struct LibraryUi {
+    /// The host opens the file dialog between frames and verifies this exact row.
+    pub locate_original: Option<core_model::catalog::ImageRow>,
     /// Grid cell edge in points (zoom slider, 100..=320).
     pub cell_size: f32,
     /// Search box text.
@@ -96,6 +98,7 @@ impl LibraryUi {
 impl Default for LibraryUi {
     fn default() -> Self {
         Self {
+            locate_original: None,
             cell_size: DEFAULT_CELL,
             search: String::new(),
             search_edited_at: None,

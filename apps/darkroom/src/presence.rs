@@ -18,7 +18,7 @@ const RECENT: u64 = 2048;
 /// Rows waiting for a stat; later asks re-queue them.
 const PENDING_CAP: usize = 1024;
 
-type Key = (i64, String);
+type Key = (i64, String, String);
 
 struct Entry {
     value: Presence,
@@ -64,12 +64,12 @@ impl PresenceStore {
     }
 
     /// Cached answer; [`Presence::Unknown`] until the worker has checked. Never touches the disk.
-    pub fn ask(&self, image_id: i64, path: &str) -> Presence {
+    pub fn ask(&self, image_id: i64, path: &str, hash: &str) -> Presence {
         let (inner, cvar) = &*self.shared;
         let mut guard = lock(inner);
         guard.tick += 1;
         let tick = guard.tick;
-        let key = (image_id, path.to_owned());
+        let key = (image_id, path.to_owned(), hash.to_owned());
         let (value, needs_check) = match guard.cache.get_mut(&key) {
             Some(entry) => {
                 entry.asked = tick;
@@ -114,10 +114,16 @@ impl Drop for PresenceStore {
 
 /// Only a definite "not found" counts as missing: a permission error or a flaky mount must not
 /// paint every photo as lost.
-fn check(path: &str) -> Presence {
-    match std::fs::metadata(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Presence::Missing,
-        _ => Presence::Present,
+fn check(path: &str, hash: &str) -> Presence {
+    use core_library::reconcile::SourceStatus;
+    match SourceStatus::check(
+        std::path::Path::new(path),
+        hash,
+        &mut core_raw::WarmSource::default(),
+    ) {
+        SourceStatus::Missing | SourceStatus::Replaced => Presence::Missing,
+        SourceStatus::Verified => Presence::Present,
+        SourceStatus::Unavailable => Presence::Unknown,
     }
 }
 
@@ -136,7 +142,7 @@ fn worker_loop(shared: &(Mutex<Inner>, Condvar), wake: &(dyn Fn() + Send + Sync)
                 guard = cvar.wait(guard).unwrap_or_else(PoisonError::into_inner);
             }
         };
-        let value = check(&key.1);
+        let value = check(&key.1, &key.2);
         let changed = record(&mut lock(inner), key, value, generation);
         if changed {
             wake();
@@ -207,7 +213,7 @@ mod tests {
     fn wait_for(store: &PresenceStore, id: i64, path: &str, want: Presence) -> bool {
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            if store.ask(id, path) == want {
+            if store.ask(id, path, &core_raw::hex(&core_raw::content_hash(b"x"))) == want {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -224,7 +230,7 @@ mod tests {
         let path = file.to_str().unwrap();
         let (store, wakes) = store();
         assert_eq!(
-            store.ask(1, path),
+            store.ask(1, path, &core_raw::hex(&core_raw::content_hash(b"x"))),
             Presence::Unknown,
             "first ask never blocks"
         );
@@ -232,7 +238,7 @@ mod tests {
         assert!(wakes.load(Ordering::SeqCst) >= 1);
         std::fs::remove_file(&file).unwrap();
         assert_eq!(
-            store.ask(1, path),
+            store.ask(1, path, &core_raw::hex(&core_raw::content_hash(b"x"))),
             Presence::Present,
             "cached until invalidated"
         );
@@ -246,7 +252,10 @@ mod tests {
         let (store, _) = store();
         let path = std::env::temp_dir().join("darkroom-presence-never-existed.cr3");
         let path = path.to_str().unwrap();
-        assert_eq!(store.ask(7, path), Presence::Unknown);
+        assert_eq!(
+            store.ask(7, path, &core_raw::hex(&core_raw::content_hash(b"x"))),
+            Presence::Unknown
+        );
         assert!(wait_for(&store, 7, path, Presence::Missing));
     }
 

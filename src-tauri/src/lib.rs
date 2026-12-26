@@ -47,10 +47,22 @@ mod segment;
 use state::AppState;
 use tauri::Manager;
 
+struct FixtureDirectory(std::path::PathBuf);
+
+fn data_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<std::path::PathBuf, String> {
+    if let Some(dir) = app.try_state::<FixtureDirectory>() {
+        return Ok(dir.0.clone());
+    }
+    app.path()
+        .app_data_dir()
+        .map_err(|e| format!("Cannot locate the catalog directory. {e}"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
+        .manage(core_runtime::export_batch::ExportBatches::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init());
@@ -67,6 +79,11 @@ pub fn run() {
             protocol::handle_thumb(ctx, req, responder)
         })
         .setup(|app| {
+            #[cfg(debug_assertions)]
+            if let Some(workspace)=std::env::var_os("DARKROOM_QA_WORKSPACE") {
+                use core_runtime::dev_catalog::{prepare,Host};
+                app.manage(FixtureDirectory(prepare(std::path::Path::new(&workspace),Host::Legacy)?));
+            }
             // Logging must never keep the app from starting — fall back to stderr-only.
             if let Err(e) = logging::init(app.handle()) {
                 eprintln!("darkroom: file logging unavailable: {e}");
@@ -215,6 +232,8 @@ pub fn run() {
             commands::snapshot_restore,
             commands::snapshot_rename,
             commands::snapshot_delete,
+            commands::begin_export_batch,
+            commands::end_export_batch,
             commands::export_image,
             commands::cull_set_rating,
             commands::cull_set_flag,
@@ -252,6 +271,7 @@ pub fn run() {
             commands::hdr_export_dng,
             commands::image_sources,
             commands::image_pair,
+            commands::locate_original,
             commands::image_pair_unlink,
             commands::thumb_cache_cap,
             commands::thumb_cache_size,

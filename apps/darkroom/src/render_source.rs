@@ -4,7 +4,6 @@
 //! size the source.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use crate::photo_worker::unsupported_reason;
 use core_model::document::{EditDocument, ReadStatus};
@@ -28,15 +27,8 @@ pub fn interpret_edit(json: String, stored_version: i64) -> Result<DevelopParams
 /// Read `path`, require its bytes to hash to `expected_hash`, and decode them at FULL resolution.
 /// Never the proxy decode: pixels that reach a disk tier must be the real ones.
 pub fn decode_checked(path: &Path, expected_hash: &str) -> Result<LinearImage, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-    if core_raw::hex(&core_raw::content_hash(&bytes)) != expected_hash {
-        return Err(format!(
-            "{} no longer matches the catalogued content",
-            path.display()
-        ));
-    }
-    let source = core_raw::source_from_bytes(Arc::new(bytes), path);
+    let source = core_raw::source_from_verified_path(path, expected_hash)
+        .map_err(|error| format!("could not read {}. {error}", path.display()))?;
     core_raw::develop_linear(&source)
         .map_err(|error| format!("could not decode {}: {error}", path.display()))
 }

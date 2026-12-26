@@ -67,7 +67,7 @@ fn report_lines(report: &ImportReport) -> Vec<String> {
         (report.failed, "failed"),
         (report.paired, "paired"),
         (report.unsupported, "unsupported"),
-        (report.source_retained, "originals kept (trash failed)"),
+        (report.source_retained, "originals kept"),
         (report.not_processed, "not processed"),
     ] {
         if n > 0 {
@@ -95,10 +95,14 @@ pub(super) fn result_toast(
                     if report.interrupted {
                         ui.label(RichText::new("Stopped early").color(theme::STAR));
                     }
-                    if let Some(err) = &report.options_error {
-                        ui.label(
-                            RichText::new(format!("Marks not applied: {err}")).color(theme::REJECT),
-                        );
+                    if !report.failures.is_empty() {
+                        egui::ScrollArea::vertical()
+                            .max_height(120.0)
+                            .show(ui, |ui| {
+                                for failure in &report.failures {
+                                    ui.label(RichText::new(failure).color(theme::REJECT));
+                                }
+                            });
                     }
                     ui.horizontal(|ui| {
                         if ui.button("Show").clicked() {

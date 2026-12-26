@@ -17,11 +17,11 @@ const DEADLINE: Duration = Duration::from_secs(10);
 /// The durable half of a save: the edit and its mirror intent, in one transaction.
 fn save(db: &SharedDb, id: i64) {
     let db = db.lock().unwrap();
-    core_library::save_edit_with_intent(&db.conn, id, 7, PARAMS, core_library::now_epoch())
+    core_library::save_edit_with_intent(&db.conn, id, 6, PARAMS, core_library::now_epoch())
         .unwrap();
 }
 
-/// A real file on disk plus a `present` row in `db`; `tag` is the content-hash byte. Image id back.
+/// A real file on disk plus a `present` row in `db`; `tag` is the repeated file byte. Image id back.
 fn insert(db: &SharedDb, dir: &Path, tag: u8, filename: &str) -> i64 {
     let path = dir.join(filename);
     std::fs::write(&path, vec![tag; 64]).unwrap();
@@ -31,7 +31,11 @@ fn insert(db: &SharedDb, dir: &Path, tag: u8, filename: &str) -> i64 {
             "INSERT INTO images(content_hash, file_size, path, original_filename,
                                 status, capture_date, imported_at)
              VALUES (?1, 64, ?2, ?3, 'present', 1000, 0)",
-            params![vec![tag; 32], path.display().to_string(), filename],
+            params![
+                &core_raw::content_hash(&[tag; 64])[..],
+                path.display().to_string(),
+                filename
+            ],
         )
         .unwrap();
     db.conn.last_insert_rowid()
@@ -74,7 +78,7 @@ fn a_queued_intent_reaches_disk_without_the_host_asking() {
         Some(serde_json::from_str::<serde_json::Value>(PARAMS).unwrap()),
         "the file carries the params the catalog committed"
     );
-    assert_eq!(sidecar.process_version, Some(7));
+    assert_eq!(sidecar.process_version, Some(6));
 
     let started = Instant::now();
     service.shutdown().expect("the mirror thread joins");

@@ -195,6 +195,9 @@ pub struct RejectSummary {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RejectDeleteResult {
+    /// Individual file failures and recovery instructions.
+    #[serde(default)]
+    pub errors: Vec<String>,
     pub trashed: usize,
     pub failed: usize,
     pub companions: usize,

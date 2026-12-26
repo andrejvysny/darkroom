@@ -1,15 +1,28 @@
-import { developGetEdit, exportImage, type ImageRow } from "./ipc";
+import { beginExportBatch, developGetEdit, endExportBatch, exportImage, type ImageRow } from "./ipc";
+import { developPersistence } from "./developPersistence";
 import { useAppStore } from "../store/app";
 
-/** One image queued for export. `captureDate`/`importedAt` feed the `{date}` token. */
+/** One image queued for export. `captureDate` feeds the `{date}` token. */
 export interface ExportTarget {
   id: number;
+  path: string;
+  contentHash: string;
   filename: string;
   captureDate: number | null;
   importedAt: number;
 }
 
 export type ExportFormat = "jpeg" | "png";
+
+/** Session report. Preserve the source identity when preparing an explicit retry. */
+export interface ExportResult {
+  target: ExportTarget;
+  format: ExportFormat;
+  intended: string;
+  actual: string | null;
+  status: "written" | "failed" | "cancelled" | "not started";
+  reason: string | null;
+}
 
 export interface ExportOptions {
   /** Destination folder (absolute). */
@@ -24,6 +37,8 @@ export interface ExportOptions {
 export function toExportTarget(row: ImageRow): ExportTarget {
   return {
     id: row.id,
+    path: row.path,
+    contentHash: row.contentHash,
     filename: row.filename,
     captureDate: row.captureDate,
     importedAt: row.importedAt,
@@ -48,11 +63,11 @@ export function openExport(ids: number[]): void {
   st.setExportTargets(targets);
 }
 
-/** epoch seconds → local `YYYY-MM-DD`. */
+/** epoch seconds → UTC `YYYY-MM-DD`. */
 function ymd(epochSec: number): string {
   const d = new Date(epochSec * 1000);
   const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`;
 }
 
 // Characters illegal in a filename on macOS/Windows → replaced with '_'.
@@ -85,7 +100,7 @@ export function previewName(
 ): string {
   return applyTemplate(template, {
     original: target.filename,
-    dateStr: ymd(target.captureDate ?? target.importedAt),
+    dateStr: target.captureDate == null ? "unknown" : ymd(target.captureDate),
     seq,
   });
 }
@@ -98,38 +113,92 @@ export function previewName(
 export async function runExportBatch(
   targets: ExportTarget[],
   opts: ExportOptions,
-): Promise<void> {
+  signal?: AbortSignal,
+  onProgress?: (label: string) => void,
+): Promise<ExportResult[]> {
   const setToast = useAppStore.getState().setToast;
   if (targets.length === 0) {
     setToast("Select photos to export");
-    return;
+    return [];
   }
   const ext = opts.format === "png" ? "png" : "jpg";
   const used = new Set<string>();
-  let done = 0;
-  let failed = 0;
-  let firstError = "";
-  for (let i = 0; i < targets.length; i++) {
-    const t = targets[i];
+  // Freeze all requested edits before the first render.
+  // Failed saves remain dirty even when flush() resolves.
+  const inputs = await Promise.allSettled(targets.map(async (t) => {
+    await developPersistence.flush(t.id);
+    if (developPersistence.isDirty(t.id)) {
+      throw new Error("The current edit could not be saved. Retry the save first.");
+    }
+    return developGetEdit(t.id, true);
+  }));
+  const report: ExportResult[] = [];
+  let batchId: number | undefined;
+  let startError: unknown;
+  if (!signal?.aborted) {
     try {
-      const params = await developGetEdit(t.id);
-      const name = previewName(t, opts.template, i + 1);
+      batchId = await beginExportBatch();
+    } catch (error) {
+      startError = error;
+    }
+  }
+  // The token exists before enqueue. A stop racing the IPC reply still
+  // respects the worker's outcome for a file that has already been published.
+  let ending: Promise<void> | undefined;
+  const stop = () => {
+    if (batchId == null) return;
+    ending ??= endExportBatch(batchId).catch((error: unknown) => {
+      setToast(`Could not confirm Stop. ${String(error)}`);
+      ending = undefined;
+    });
+  };
+  signal?.addEventListener("abort", stop, { once: true });
+  try {
+    for (const [i, target] of targets.entries()) {
+      const name = previewName(target, opts.template, i + 1);
       let unique = name;
       for (let n = 1; used.has(unique.toLowerCase()); n++) unique = `${name}-${n}`;
       used.add(unique.toLowerCase());
-      const dest = `${opts.dir}/${unique}.${ext}`;
-      await exportImage(t.id, params, opts.format, dest, opts.quality);
-      done += 1;
-    } catch (error) {
-      failed += 1;
-      if (!firstError) firstError = String(error);
+      const intended = `${opts.dir}/${unique}.${ext}`;
+      const item: ExportResult = {
+        target, format: opts.format, intended, actual: null, status: "not started", reason: null,
+      };
+      report.push(item);
+      if (signal?.aborted) {
+        item.reason = "Batch stopped";
+        continue;
+      }
+      try {
+        const input = inputs[i];
+        if (input.status === "rejected") throw input.reason;
+        if (batchId == null) throw startError;
+        const progress = `${target.filename} · ${i} complete · ${targets.length - i} remaining`;
+        onProgress?.(progress);
+        await exportImage(target.id, input.value, opts.format, intended, opts.quality,
+          [target.path, target.contentHash], batchId);
+        item.status = "written";
+        item.actual = intended;
+      } catch (error) {
+        item.reason = error instanceof Error ? error.message : String(error);
+        item.status = item.reason === "Export cancelled" ? "cancelled" : "failed";
+      }
     }
-    setToast(`Exporting ${done + failed} / ${targets.length}…`);
+  } finally {
+    signal?.removeEventListener("abort", stop);
+    stop();
+    await ending;
   }
-  const where = opts.dir.split("/").pop();
-  setToast(
-    failed > 0
-      ? `Exported ${done}, ${failed} failed → ${where}: ${firstError}`
-      : `Exported ${done} → ${where}`,
-  );
+  useAppStore.getState().setExportReport(report);
+  const done = report.filter((r) => r.actual !== null).length;
+  const failures = report.filter((r) => r.status === "failed");
+  const cancelled = report.filter((r) => r.status === "cancelled").length;
+  const skipped = report.length - done - failures.length - cancelled;
+  const where = opts.dir.split(/[\\/]/).pop();
+  const first = failures[0];
+  const summary = first
+    ? `Exported ${done}, ${failures.length} failed → ${where} — ${first.target.filename} — ${first.reason}`
+    : `Exported ${done} → ${where}`;
+  setToast([summary, cancelled && `${cancelled} cancelled`, skipped && `${skipped} not started`]
+    .filter(Boolean).join(" · "));
+  return report;
 }

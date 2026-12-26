@@ -6,9 +6,13 @@ license.workspace = true
 
 [dependencies]
 core-db = { path = "../core-db" }
+core-library = { path = "../core-library" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 trash = "5"
 # JPEG decode only — perceptual dHash is computed from the cached thumbnail JPEGs.
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 rustdct = "0.7"
+
+[dev-dependencies]
+core-raw = { path = "../core-raw" }

@@ -322,7 +322,7 @@ export default function SettingsModal({ open, onClose }: SettingsModalProps) {
     setSidecarBusy(true);
     void sidecarsWriteAll()
       .then((n) => showStatus(`Wrote ${n} sidecar file(s)`))
-      .catch(() => showStatus("Failed to write sidecars"))
+      .catch((error: unknown) => showStatus(String(error)))
       .finally(() => setSidecarBusy(false));
   };
 
@@ -330,7 +330,7 @@ export default function SettingsModal({ open, onClose }: SettingsModalProps) {
     setSidecarBusy(true);
     void sidecarsRebuild()
       .then((n) => showStatus(`Restored ${n} image(s) from sidecars`))
-      .catch(() => showStatus("Failed to rebuild from sidecars"))
+      .catch((error: unknown) => showStatus(String(error)))
       .finally(() => setSidecarBusy(false));
   };
 
@@ -752,7 +752,7 @@ export default function SettingsModal({ open, onClose }: SettingsModalProps) {
             <div style={descStyle}>
               Edits, ratings, and keywords are written to a small{" "}
               <code>.json</code> file next to each RAW, so the catalog can be
-              rebuilt if lost.
+              rebuilt if lost. Rebuild fills blank entries and keeps existing catalog edits.
             </div>
             <div style={{ display: "flex", gap: 8 }}>
               <button

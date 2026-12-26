@@ -279,3 +279,26 @@ fn user_presets_are_deletable() {
         .click(&with_preset, "export_delete_preset")
         .contains(&ExportRequest::DeletePreset("Web".into())));
 }
+
+#[test]
+fn retained_report_only_offers_retry_for_unwritten_target() {
+    use core_app::export::{ExportResult, ExportStatus};
+    let mut v = view();
+    let mut h = Harness::new(snapshot(Some(1)));
+    let item = |id: i64, status| ExportResult {
+        image: ImageId(id),
+        source: Some(format!("/in/{id}.cr3")),
+        intended: format!("/out/{id}.jpg").into(),
+        format: ExportFormat::Jpeg,
+        status,
+    };
+    v.last_report = vec![item(1, ExportStatus::Written("/out/1.jpg".into()))];
+    h.settle(&v);
+    assert!(h.rect("export_retry").is_none());
+    v.last_report
+        .push(item(2, ExportStatus::Failed("no space".into())));
+    h.settle(&v);
+    assert!(h
+        .click(&v, "export_retry")
+        .contains(&ExportRequest::ReviewRetry(1)));
+}

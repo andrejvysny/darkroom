@@ -33,6 +33,22 @@
       "test": "coverage gap: command-specific parity test not yet identified"
     },
     {
+      "name": "begin_export_batch",
+      "source": "src-tauri/src/commands.rs",
+      "behavior": "Reserve a job-specific stop token before submitting the first photo.",
+      "target": "core-runtime",
+      "task": "DARKROOM-115",
+      "test": "crates/core-runtime/src/export_batch.rs"
+    },
+    {
+      "name": "end_export_batch",
+      "source": "src-tauri/src/commands.rs",
+      "behavior": "Retire a batch ID and stop unpublished work, preserving published results.",
+      "target": "core-runtime",
+      "task": "DARKROOM-115",
+      "test": "e2e/tests/mock/export-safety.spec.ts"
+    },
+    {
       "name": "export_image",
       "source": "src-tauri/src/commands.rs",
       "behavior": "Render full-resolution PNG or JPEG; refuse existing destination or source overwrite; default JPEG quality 92; originals remain unchanged.",

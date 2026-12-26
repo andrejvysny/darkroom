@@ -21,6 +21,7 @@ pub mod presets;
 pub mod query;
 pub mod reconcile;
 pub mod reject;
+pub mod relink;
 pub mod remove;
 pub mod settings;
 pub mod sidecar;

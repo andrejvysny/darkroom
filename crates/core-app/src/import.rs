@@ -95,6 +95,7 @@ pub struct ImportReport {
     pub added: usize,
     pub skipped: usize,
     pub failed: usize,
+    pub failures: Vec<String>,
     /// Move imports whose source could not be trashed (the copy is in the library).
     pub source_retained: usize,
     pub paired: usize,
@@ -102,8 +103,6 @@ pub struct ImportReport {
     pub not_processed: usize,
     /// Stopped (Stop pressed, catalog closed, or quitting) before every file was processed.
     pub interrupted: bool,
-    /// Post-import marks (rating/flag/keywords/collection) failed; the photos are imported.
-    pub options_error: Option<String>,
 }
 
 /// Where the import service stands.

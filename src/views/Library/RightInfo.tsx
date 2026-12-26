@@ -1,5 +1,5 @@
 import { Fragment, useState, useEffect } from "react";
-import { save } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   thumbUrl,
   imageDetections,
@@ -15,6 +15,7 @@ import {
   imageSources,
   imagePair,
   imagePairUnlink,
+  locateOriginal,
   hdrExportDng,
   DETECTION_CATEGORIES,
   type HistData,
@@ -151,6 +152,21 @@ export default function RightInfo({
   const [hist, setHist] = useState<HistData | null>(null);
   const [sources, setSources] = useState<MergeSources | null>(null);
   const [pair, setPair] = useState<PairInfo | null>(null);
+  const [locating, setLocating] = useState(false);
+  async function locate(row: ImageRow) {
+    setLocating(true);
+    try {
+      const file = await open({ directory: false, multiple: false,
+        title: `Locate ${row.filename} in a watched folder` });
+      if (typeof file !== "string") return;
+      await locateOriginal(row, file);
+      setToast(`Verified and relinked ${row.filename}`);
+    } catch (error) {
+      setToast(`Could not relink ${row.filename}. ${String(error)}`);
+    } finally {
+      setLocating(false);
+    }
+  }
   const [exportingDng, setExportingDng] = useState(false);
 
   useEffect(() => {
@@ -543,6 +559,16 @@ export default function RightInfo({
               </Fragment>
             ))}
           </dl>
+        )}
+        {meta && (
+          <button
+            onClick={() => void locate(meta)}
+            disabled={locating}
+            title="Choose an exact copy inside a watched folder. The original path must be empty."
+            style={{ marginTop: 10, fontSize: 12, cursor: "pointer", color: "var(--color-t2)" }}
+          >
+            {locating ? "Verifying…" : "Locate missing original…"}
+          </button>
         )}
         {meta !== null && meta.format === "hdr" && (
           <button

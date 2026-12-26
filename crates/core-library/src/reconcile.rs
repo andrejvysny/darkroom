@@ -13,36 +13,72 @@ pub struct ReconcileStats {
     pub restored: usize,
 }
 
-/// Re-stat every catalog row against disk and update its `status`. Returns what changed. The status
-/// updates run in one transaction so a fully-unplugged volume doesn't fsync per row.
-pub fn reconcile(conn: &Connection) -> Result<ReconcileStats, LibError> {
-    let rows: Vec<(i64, String, String)> = {
-        let mut stmt = conn.prepare("SELECT id, path, status FROM images")?;
-        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        mapped.collect::<core_db::rusqlite::Result<_>>()?
-    };
+/// Distinguish an unplugged source or a replacement from a transient I/O failure.
+/// The original row remains the recovery identity in every case.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceStatus {
+    Verified,
+    Missing,
+    Replaced,
+    Unavailable,
+}
 
+impl SourceStatus {
+    pub fn check(path: &std::path::Path, hash: &str, cache: &mut core_raw::WarmSource) -> Self {
+        match cache.check(path, hash) {
+            Ok(()) => Self::Verified,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::Missing,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Self::Replaced,
+            Err(_) => Self::Unavailable,
+        }
+    }
+
+    pub fn transition(self, status: &str) -> Option<&'static str> {
+        match (self, status) {
+            (Self::Verified, "missing") => Some("present"),
+            (Self::Missing | Self::Replaced, "present") => Some("missing"),
+            _ => None,
+        }
+    }
+}
+
+/// Standalone scan. Hosts with a shared connection capture the same four columns,
+/// release the catalog mutex for the file checks and condition the update on all four.
+pub fn reconcile(conn: &Connection) -> Result<ReconcileStats, LibError> {
+    let rows = {
+        let mut stmt =
+            conn.prepare("SELECT id,path,status,lower(hex(content_hash)) FROM images")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        rows.collect::<core_db::rusqlite::Result<Vec<_>>>()?
+    };
+    let changes: Vec<_> = rows
+        .into_iter()
+        .filter_map(|(id, path, status, hash)| {
+            let new = SourceStatus::check(
+                std::path::Path::new(&path),
+                &hash,
+                &mut core_raw::WarmSource::default(),
+            )
+            .transition(&status)?;
+            Some((id, path, status, hash, new))
+        })
+        .collect();
     let mut stats = ReconcileStats::default();
     let tx = conn.unchecked_transaction()?;
-    for (id, path, status) in rows {
-        let exists = std::path::Path::new(&path).exists();
-        match (status.as_str(), exists) {
-            ("present", false) => {
-                tx.execute(
-                    "UPDATE images SET status='missing' WHERE id=?1",
-                    params![id],
-                )?;
-                stats.now_missing += 1;
-            }
-            ("missing", true) => {
-                tx.execute(
-                    "UPDATE images SET status='present' WHERE id=?1",
-                    params![id],
-                )?;
-                crate::outbox::reset_outbox_schedule(&tx, Some(id))?;
-                stats.restored += 1;
-            }
-            _ => {}
+    for (id, path, status, hash, new) in changes {
+        if tx.execute("UPDATE images SET status=?1 WHERE id=?2 AND path=?3 AND status=?4 AND lower(hex(content_hash))=?5",params![new,id,path,status,hash])?==0 {continue;}
+        if new == "present" {
+            crate::outbox::reset_outbox_schedule(&tx, Some(id))?;
+            stats.restored += 1;
+        } else {
+            stats.now_missing += 1;
         }
     }
     tx.commit()?;
@@ -59,7 +95,7 @@ mod tests {
             .execute(
                 "INSERT INTO images(content_hash, file_size, path, original_filename, status, imported_at)
                  VALUES(?1, 1, ?2, ?3, ?4, 0)",
-                params![&[0u8; 32][..], path, path, status],
+                params![&core_raw::content_hash(b"x")[..], path, path, status],
             )
             .unwrap();
     }

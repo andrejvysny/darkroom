@@ -496,7 +496,16 @@ export function useDevelop() {
   // moments (tab hidden, window blur, leaving Develop) durable write points.
   useEffect(() => {
     configureDevelopPersistence({
-      onError: (m) => useDevelopStore.getState().setSaveError(m),
+      onError: (ids) => {
+        const rows = useAppStore.getState().libraryImages;
+        const names = ids.map((id) => {
+          const row = rows.find((photo) => photo.id === id);
+          return row ? `${row.filename} (#${id})` : `photo #${id}`;
+        });
+        useDevelopStore.getState().setSaveError(names.length
+          ? `Catalog save failed for ${names.join(", ")}. Darkroom will keep trying.`
+          : null);
+      },
       afterSave: (id) => {
         void developRegenThumb(id);
       },

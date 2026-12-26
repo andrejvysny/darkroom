@@ -11,8 +11,8 @@ pub struct SourceKey {
 
 #[derive(Clone, Debug)]
 pub struct PublicationToken {
-    image_id: ImageId,
-    key: SourceKey,
+    pub(crate) image_id: ImageId,
+    pub(crate) key: SourceKey,
     epoch: u64,
     revision: u64,
 }

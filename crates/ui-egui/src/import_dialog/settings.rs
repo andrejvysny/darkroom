@@ -9,19 +9,19 @@ use egui::{RichText, Ui};
 
 const MODES: [(ImportMode, &str, &str); 3] = [
     (
+        ImportMode::Reference,
+        "Reference",
+        "Catalog in place and watch the source folder.",
+    ),
+    (
         ImportMode::Copy,
         "Copy",
-        "Copy into the library (routed by date); source untouched.",
+        "Copy into dated folders and keep originals.",
     ),
     (
         ImportMode::Move,
-        "Move",
-        "Copy + verify, then Trash the originals.",
-    ),
-    (
-        ImportMode::Reference,
-        "Reference",
-        "Catalog in place; source folder is watched.",
+        "Move…",
+        "Copy into dated folders, then send eligible originals to Trash.",
     ),
 ];
 
@@ -38,7 +38,7 @@ pub(super) fn show(
 ) {
     theme::section_heading(ui, "Mode");
     let labels: Vec<&str> = MODES.iter().map(|m| m.1).collect();
-    let current = MODES.iter().position(|m| m.0 == state.mode).unwrap_or(2);
+    let current = MODES.iter().position(|m| m.0 == state.mode).unwrap_or(0);
     if let Some(i) = widgets::segmented(ui, &labels, current) {
         state.mode = MODES[i].0;
     }
@@ -46,7 +46,7 @@ pub(super) fn show(
     if state.mode == ImportMode::Move {
         note(
             ui,
-            "Warning: originals are sent to the Trash after a verified copy.",
+            "Originals stay on the source when storage or verification checks fail.",
             theme::STAR,
         );
     }

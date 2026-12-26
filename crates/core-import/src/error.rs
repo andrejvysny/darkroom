@@ -2,6 +2,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ImportError {
+    #[error("Sidecar recovery required. {0}")]
+    Sidecar(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("sqlite: {0}")]

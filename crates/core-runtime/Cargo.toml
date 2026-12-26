@@ -16,6 +16,7 @@ core-app = { path = "../core-app" }
 core-model = { path = "../core-model" }
 core-db = { path = "../core-db" }
 core-library = { path = "../core-library" }
+core-raw = { path = "../core-raw" }
 core-import = { path = "../core-import" }
 core-preset = { path = "../core-preset" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }

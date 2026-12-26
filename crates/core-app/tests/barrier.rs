@@ -171,7 +171,7 @@ fn a_changed_source_blocks_retries_cancels_quit_and_is_cleared_by_an_explicit_di
     assert!(s.snapshot().editor.document.dirty);
 
     let refused = s.dispatch(Command::RequestShutdown).unwrap_err();
-    let AppError::SaveFailed { image, message } = refused else {
+    let AppError::SaveFailed { image, message, .. } = refused else {
         panic!("expected SaveFailed");
     };
     assert_eq!(image, "raw.cr3");
@@ -215,7 +215,7 @@ fn a_source_change_found_mid_barrier_cancels_it_with_the_file_named() {
     assert!(snap.catalog_ready, "close was cancelled");
     assert!(matches!(
         &snap.error,
-        Some(AppError::SaveFailed { image, message })
+        Some(AppError::SaveFailed { image, message, .. })
             if image == "raw.cr3" && message.contains("changed on disk")
     ));
     assert!(matches!(
@@ -373,4 +373,52 @@ fn removing_the_open_photo_clears_selection_and_refreshes_reads() {
         });
         assert!(found, "missing {want}");
     }
+}
+
+#[test]
+fn retry_is_bound_to_the_failed_source_and_only_the_latest_success_clears_the_banner() {
+    let (mut s, _clock) = ready();
+    expose(&mut s, 0.1).unwrap();
+    let effects = s.dispatch(Command::RequestShutdown).unwrap();
+    fail(
+        &mut s,
+        &effects[0],
+        AppError::Catalog("write refused".into()),
+    );
+    let failed = s.snapshot();
+    let Some(AppError::SaveFailed {
+        key: Some(key),
+        retryable: true,
+        ..
+    }) = &failed.error
+    else {
+        panic!("expected a retryable failure")
+    };
+    let mut other = (**key).clone();
+    other.content_hash = "ab".repeat(32);
+    assert_eq!(s.dispatch(Command::RetrySave(other)), Err(AppError::Stale));
+    expose(&mut s, 0.2).unwrap();
+    let retried = s.dispatch(Command::RetrySave((**key).clone())).unwrap();
+    assert_eq!(
+        s.dispatch(Command::RetrySave((**key).clone())),
+        Err(AppError::Stale)
+    );
+    assert!(matches!(&retried[0].operation,Operation::SaveEdit{params,..} if params.exposure==0.2));
+    expose(&mut s, 0.3).unwrap();
+    let ack = |n| {
+        Ok(Outcome::Saved {
+            catalog_revision: core_model::identity::CatalogRevision(n),
+            mirror: core_app::state::MirrorStatus::Unknown,
+            edited_at: 1,
+        })
+    };
+    done(&mut s, &retried[0], ack(1));
+    assert_eq!(s.snapshot().error, failed.error);
+    let next = s.tick(10_000).unwrap();
+    done(&mut s, &next[0], ack(2));
+    assert!(s.snapshot().error.is_none());
+    assert_eq!(
+        s.dispatch(Command::RetrySave((**key).clone())),
+        Err(AppError::Stale)
+    );
 }

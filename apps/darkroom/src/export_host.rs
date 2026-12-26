@@ -10,11 +10,15 @@ use core_app::export::{
 use core_app::state::ApplicationSnapshot;
 use core_model::identity::ImageId;
 use core_model::settings::{set_native, ExportLast};
-use core_runtime::export_io::local_ymd;
+use core_runtime::export_io::catalog_ymd;
 use core_runtime::import::ImportPlatform;
 use std::path::PathBuf;
 
+type Source = Option<core_runtime::publication::SourceKey>;
+
 pub struct ExportHost {
+    sources: Vec<Source>,
+    last_targets: Vec<(ExportTarget, Source)>,
     view: ExportView,
     worker: Option<ExportWorker>,
 }
@@ -22,6 +26,8 @@ pub struct ExportHost {
 impl ExportHost {
     pub fn new(worker: Option<ExportWorker>) -> Self {
         Self {
+            sources: Vec::new(),
+            last_targets: Vec::new(),
             view: ExportView::default(),
             worker,
         }
@@ -59,6 +65,22 @@ impl ExportHost {
             ExportRequest::SavePreset(name) => self.save_preset(&name, settings),
             ExportRequest::DeletePreset(name) => self.delete_preset(&name, settings),
             ExportRequest::Start => self.start(snapshot, settings),
+            ExportRequest::ReviewRetry(index) => {
+                if !self.view.busy()
+                    && self
+                        .view
+                        .last_report
+                        .get(index)
+                        .is_some_and(|r| r.retryable())
+                {
+                    if let Some((target, source)) = self.last_targets.get(index).cloned() {
+                        self.view.targets = vec![target];
+                        self.sources = vec![source];
+                        self.view.phase = ExportPhase::Idle;
+                        self.view.error = None;
+                    }
+                }
+            }
             ExportRequest::Cancel => self.cancel(),
             ExportRequest::SetTemplate(_)
             | ExportRequest::SetFormat(_)
@@ -98,15 +120,18 @@ impl ExportHost {
                 ExportEvent::Finished {
                     done,
                     failed,
-                    first_error,
+                    report,
                     dir,
                 } => {
-                    self.view.phase = ExportPhase::Finished {
-                        done,
-                        failed,
-                        first_error,
-                        dir,
-                    };
+                    self.last_targets = self
+                        .view
+                        .targets
+                        .iter()
+                        .cloned()
+                        .zip(self.sources.iter().cloned())
+                        .collect();
+                    self.view.last_report = report;
+                    self.view.phase = ExportPhase::Finished { done, failed, dir };
                 }
             }
         }
@@ -127,26 +152,37 @@ impl ExportHost {
             self.view.open = true;
             return Ok(());
         }
-        let targets: Vec<ExportTarget> = ids
+        let mut sources = Vec::with_capacity(ids.len());
+        let targets: Vec<_> = ids
             .iter()
-            .filter_map(|id| {
+            .map(|id| {
                 let row = snapshot
                     .library
                     .rows
                     .iter()
                     .find(|row| row.id == id.0)
-                    .or_else(|| snapshot.editor.image.as_ref().filter(|row| row.id == id.0))?;
-                Some(ExportTarget {
+                    .or_else(|| snapshot.editor.image.as_ref().filter(|row| row.id == id.0));
+                sources.push(row.map(|row| core_runtime::publication::SourceKey {
+                    path: row.path.clone(),
+                    hash: row.content_hash.clone(),
+                }));
+                ExportTarget {
                     image: *id,
-                    filename: row.filename.clone(),
-                    date: local_ymd(row.capture_date.unwrap_or(row.imported_at)),
-                })
+                    filename: row
+                        .map_or_else(|| format!("Photo {}", id.0), |row| row.filename.clone()),
+                    date: row
+                        .and_then(|row| row.capture_date)
+                        .map(catalog_ymd)
+                        .unwrap_or_else(|| "unknown".into()),
+                }
             })
             .collect();
         if targets.is_empty() {
             return Err("Select a photo to export".into());
         }
+        self.sources = sources;
         let mut view = ExportView {
+            last_report: std::mem::take(&mut self.view.last_report),
             open: true,
             targets,
             ..ExportView::default()
@@ -229,12 +265,25 @@ impl ExportHost {
             .view
             .targets
             .iter()
+            .zip(&self.sources)
             .zip(self.view.planned_names())
-            .map(|(target, file_name)| ExportItem {
+            .map(|((target, expected), file_name)| ExportItem {
                 image: target.image,
+                expected: expected.clone(),
+                frozen: None,
                 file_name,
             })
             .collect();
+        if let Some(selected) = snapshot.editor.selected {
+            if self.view.targets.iter().any(|t| t.image == selected)
+                && snapshot.editor.save.last_error.is_some()
+            {
+                self.view.error = Some(
+                    "The open edit could not be saved. Retry the save before exporting.".into(),
+                );
+                return;
+            }
+        }
         let open_doc = snapshot
             .editor
             .selected

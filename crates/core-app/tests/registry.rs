@@ -14,7 +14,7 @@ fn descriptors_have_unique_ids_routes_and_shortcuts() {
         }
         assert_eq!(action(descriptor.route), descriptor);
     }
-    assert_eq!(ACTIONS.len(), 22);
+    assert_eq!(ACTIONS.len(), 23);
 }
 
 #[test]
@@ -41,6 +41,7 @@ fn enabled_requirements_follow_concrete_application_state() {
     assert!(EnabledRequirement::HasSelection.is_enabled(selected));
     for id in [
         ActionId::QueryLibrary,
+        ActionId::RetrySave,
         ActionId::RefreshLibrary,
         ActionId::SelectImage,
         ActionId::LoadFolders,

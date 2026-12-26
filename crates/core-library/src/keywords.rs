@@ -137,6 +137,15 @@ pub fn remove_keyword_from_image(
 
 /// Delete a keyword entirely (FK cascade removes its image links).
 pub fn delete_keyword(conn: &Connection, keyword_id: i64) -> Result<(), LibError> {
-    conn.execute("DELETE FROM keywords WHERE id = ?1", params![keyword_id])?;
+    let tx = conn.unchecked_transaction()?;
+    let ids = tx
+        .prepare("SELECT image_id FROM image_keywords WHERE keyword_id=?1")?
+        .query_map([keyword_id], |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    tx.execute("DELETE FROM keywords WHERE id = ?1", params![keyword_id])?;
+    for id in ids {
+        crate::outbox::queue_metadata(&tx, id)?;
+    }
+    tx.commit()?;
     Ok(())
 }

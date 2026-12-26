@@ -9,7 +9,7 @@ pub use error::DedupError;
 
 use core_db::rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub const SIMILARITY_FEATURE_VERSION: i64 = 1;
 
@@ -731,12 +731,7 @@ pub struct ResolveResult {
 
 /// One victim snapshotted while the catalog was locked: everything needed to trash its file and
 /// remove its row later, without re-reading the catalog in between.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Victim {
-    pub id: i64,
-    pub path: String,
-    pub hash_hex: String,
-}
+pub type Victim = core_library::trash::TrashTarget;
 
 /// A validated resolve whose catalog reads are already done, so the file IO may run with **no
 /// lock held**. [`finalize_resolve`] re-checks each snapshot before dropping rows.
@@ -744,6 +739,7 @@ pub struct Victim {
 pub struct ResolvePlan {
     pub keep_id: i64,
     pub keep_path: String,
+    pub keep_hash: String,
     pub victims: Vec<Victim>,
 }
 
@@ -757,6 +753,7 @@ pub struct TrashedVictims {
     /// The plan's keeper path, matched against the row at finalize (a re-pointed keeper row is
     /// not the keeper we trashed against).
     pub keep_path: String,
+    pub keep_hash: String,
     /// Victims whose files are verifiably gone; their rows may be removed.
     pub gone: Vec<Victim>,
     /// Files that failed to trash; their rows must stay.
@@ -776,14 +773,14 @@ pub fn plan_resolve(
     keep_id: i64,
     trash_ids: &[i64],
 ) -> Result<ResolvePlan, DedupError> {
-    let keep_path: Option<String> = conn
+    let keeper: Option<(String, String)> = conn
         .query_row(
-            "SELECT path FROM images WHERE id=?1 AND status='present'",
+            "SELECT path, lower(hex(content_hash)) FROM images WHERE id=?1 AND status='present'",
             params![keep_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(keep_path) = keep_path else {
+    let Some((keep_path, keep_hash)) = keeper else {
         return Err(DedupError::InvalidKeeper(format!(
             "id {keep_id} is not a present image"
         )));
@@ -812,6 +809,7 @@ pub fn plan_resolve(
     Ok(ResolvePlan {
         keep_id,
         keep_path,
+        keep_hash,
         victims,
     })
 }
@@ -825,38 +823,52 @@ pub fn plan_resolve(
 /// pass started (e.g. externally deleted, or a volume unmounted before reconciliation): trashing
 /// then would send the last copy of the photo to the Trash, so nothing is trashed at all.
 ///
-/// `remove` returns `true` when the file is gone; an already-missing victim counts as gone.
 pub fn trash_victims(plan: &ResolvePlan, remove: &dyn Fn(&Path) -> bool) -> TrashedVictims {
+    trash_victims_checked(plan, &|_| true, remove)
+}
+
+/// Re-prove both identities for each victim. Filesystem work runs outside
+/// the caller's short row-check lock.
+pub fn trash_victims_checked(
+    plan: &ResolvePlan,
+    current: &dyn Fn(&Victim) -> bool,
+    remove: &dyn Fn(&Path) -> bool,
+) -> TrashedVictims {
     let mut out = TrashedVictims {
         keep_id: plan.keep_id,
         keep_path: plan.keep_path.clone(),
+        keep_hash: plan.keep_hash.clone(),
         ..Default::default()
     };
-    let keep = Path::new(&plan.keep_path);
-    for victim in &plan.victims {
-        if !keep.exists() {
+    let keeper = Victim {
+        id: plan.keep_id,
+        path: plan.keep_path.clone(),
+        hash_hex: plan.keep_hash.clone(),
+    };
+    let path = Path::new(&keeper.path);
+    for v in &plan.victims {
+        let Ok(file) = core_library::trash::verified_identity(path, &keeper.hash_hex) else {
+            out.keeper_lost = true;
+            break;
+        };
+        if !current(&keeper) {
             out.keeper_lost = true;
             break;
         }
-        let p = Path::new(&victim.path);
-        if p.exists() && !remove(p) {
+        if file.matches(Path::new(&v.path))
+            || core_library::trash::trash_one(
+                v,
+                &|| current(&keeper) && current(v) && file.matches(path),
+                remove,
+            )
+            .is_err()
+        {
             out.failed += 1;
-            continue; // leave the row intact — the file is still there
+        } else {
+            out.gone.push(v.clone());
         }
-        // Best-effort: the sidecar carries only derived state, so a failure here is not fatal.
-        let sidecar = sidecar_path(&victim.path);
-        if sidecar.exists() {
-            remove(&sidecar);
-        }
-        out.gone.push(victim.clone());
     }
     out
-}
-
-/// Mirrors `core_library::sidecar::sidecar_path` (`<image path>.json`); core-dedup does not depend
-/// on core-library, so the naming is replicated here.
-fn sidecar_path(image_path: &str) -> PathBuf {
-    PathBuf::from(format!("{image_path}.json"))
 }
 
 /// Brief lock: in one transaction, delete each gone victim's row ONLY if its path and content hash
@@ -880,8 +892,8 @@ pub fn finalize_resolve(
     let tx = conn.unchecked_transaction()?;
     let keeper_alive: Option<i64> = tx
         .query_row(
-            "SELECT 1 FROM images WHERE id=?1 AND path=?2 AND status='present'",
-            params![trashed.keep_id, trashed.keep_path],
+            "SELECT 1 FROM images WHERE id=?1 AND path=?2 AND status='present' AND lower(hex(content_hash))=?3",
+            params![trashed.keep_id, trashed.keep_path, trashed.keep_hash],
             |_| Ok(1),
         )
         .optional()?;
@@ -892,7 +904,8 @@ pub fn finalize_resolve(
         return Ok(out);
     }
     {
-        let mut check = tx.prepare("SELECT path, content_hash FROM images WHERE id=?1")?;
+        let mut check =
+            tx.prepare("SELECT path, content_hash FROM images WHERE id=?1 AND status='present'")?;
         let mut del = tx.prepare("DELETE FROM images WHERE id=?1")?;
         for victim in &trashed.gone {
             let row = check
@@ -917,7 +930,7 @@ pub fn finalize_resolve(
 /// Trash the given images (never the keeper) and remove their catalog rows.
 ///
 /// Consistency: each file is sent to the Trash *first*; a row is removed only once its file is gone
-/// (or was already missing). A file that fails to trash keeps its row, so the catalog never points
+/// after confirmed removal. A file that fails to trash keeps its row, so the catalog never points
 /// at a still-present file it thinks it deleted.
 pub fn resolve(
     conn: &Connection,
@@ -938,7 +951,7 @@ pub fn resolve_with(
     remove: &dyn Fn(&Path) -> bool,
 ) -> Result<ResolveResult, DedupError> {
     let plan = plan_resolve(conn, keep_id, trash_ids)?;
-    let trashed = trash_victims(&plan, remove);
+    let trashed = trash_victims_checked(&plan, &|t| t.current(conn), remove);
     finalize_resolve(conn, &trashed)
 }
 
@@ -977,12 +990,18 @@ pub fn plan_auto_resolve_byte_identical(conn: &Connection) -> Result<Vec<Resolve
 /// are never auto-trashed. Returns the aggregate outcome. A plan whose keeper vanishes mid-trash is
 /// aborted (`keeper_lost` counts it) and the remaining groups still proceed.
 pub fn auto_resolve_byte_identical(conn: &Connection) -> Result<ResolveResult, DedupError> {
-    let plans = plan_auto_resolve_byte_identical(conn)?;
     let ctx = make_trash_ctx();
-    let remove = |p: &Path| ctx.delete(p).is_ok();
+    auto_resolve_with(conn, &|p| ctx.delete(p).is_ok())
+}
+
+pub fn auto_resolve_with(
+    conn: &Connection,
+    remove: &dyn Fn(&Path) -> bool,
+) -> Result<ResolveResult, DedupError> {
+    let plans = plan_auto_resolve_byte_identical(conn)?;
     let mut out = ResolveResult::default();
     for plan in &plans {
-        let trashed = trash_victims(plan, &remove);
+        let trashed = trash_victims_checked(plan, &|t| t.current(conn), remove);
         let r = finalize_resolve(conn, &trashed)?;
         out.trashed += r.trashed;
         out.failed += r.failed;

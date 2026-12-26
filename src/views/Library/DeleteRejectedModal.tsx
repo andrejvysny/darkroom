@@ -74,6 +74,7 @@ export default function DeleteRejectedModal({
       const parts = [`Moved ${res.trashed} file${res.trashed === 1 ? "" : "s"} to Trash`];
       if (res.companions > 0) parts.push(`${res.companions} paired`);
       if (res.failed > 0) parts.push(`${res.failed} could not be deleted`);
+      if (res.errors?.length) parts.push(...res.errors);
       onDeleted(parts.join(" · "));
       onClose();
     } catch (e) {

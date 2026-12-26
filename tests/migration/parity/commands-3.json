@@ -49,6 +49,14 @@
       "test": "coverage gap: command-specific parity test not yet identified"
     },
     {
+      "name": "locate_original",
+      "source": "src-tauri/src/commands.rs",
+      "behavior": "Verify a chosen copy of the missing original in a watched folder before preserving its catalog identity at a new path.",
+      "target": "core-runtime",
+      "task": "DARKROOM-95",
+      "test": "crates/core-runtime/tests/relink.rs"
+    },
+    {
       "name": "image_pair_unlink",
       "source": "src-tauri/src/commands.rs",
       "behavior": "Break a pair: `secondary_id` (the camera companion) returns to the grid as a standalone image. Files on disk are untouched \u2014 this only drops the catalog link.",

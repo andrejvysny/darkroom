@@ -4,6 +4,7 @@
 //! stays in `src-tauri/src/outbox_worker.rs`; other hosts start a [`service::MirrorService`]
 //! instead of calling [`outbox::OutboxHandle::run`] themselves.
 
+pub mod bulk;
 pub mod outbox;
 pub mod service;
 pub mod write;

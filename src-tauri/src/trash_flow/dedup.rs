@@ -7,7 +7,7 @@ use core_db::rusqlite::Connection;
 use core_db::Db;
 use core_model::identity::{CatalogEpoch, ImageId};
 use core_runtime::publication::PublicationGate;
-use std::path::Path;
+
 use std::sync::Mutex;
 
 // ---------- dedup_resolve ----------
@@ -39,15 +39,6 @@ pub(crate) fn plan_resolve(
     }
     drop(gate);
     Ok(ResolveRun { epoch, plan })
-}
-
-/// Work phase, no locks held: trash each planned victim (+ sidecar), re-checking the keeper's file
-/// before every move; an aborted run reports `keeper_lost`.
-pub(crate) fn trash_resolve(
-    plan: &core_dedup::ResolvePlan,
-    remove: &dyn Fn(&Path) -> bool,
-) -> core_dedup::TrashedVictims {
-    core_dedup::trash_victims(plan, remove)
 }
 
 /// Publish phase for one group: fenced finalize + per-source re-sync + orphan hashes + events.
@@ -150,7 +141,13 @@ pub(crate) fn run_resolve(
     // held so reused row ids cannot retain another source's caches.
     st.publications.with_mutation(|| st.clear_source_caches());
     let ctx = core_dedup::make_trash_ctx();
-    let trashed = trash_resolve(&run.plan, &|p| ctx.delete(p).is_ok());
+    let trashed = core_dedup::trash_victims_checked(
+        &run.plan,
+        &|v| {
+            st.publications.epoch() == run.epoch && st.db.lock().is_ok_and(|db| v.current(&db.conn))
+        },
+        &|p| ctx.delete(p).is_ok(),
+    );
     let published = publish_resolve(&st.publications, &st.db, &run, &trashed, &|conn| {
         log_resolve_events(
             st,
@@ -214,17 +211,6 @@ pub(crate) fn plan_bulk(publications: &PublicationGate, db: &Mutex<Db>) -> Resul
     Ok(BulkRun { epoch, plans })
 }
 
-/// Work phase, no locks held: trash every plan's victims; keeper loss aborts one plan only.
-pub(crate) fn trash_bulk(
-    plans: &[core_dedup::ResolvePlan],
-    remove: &dyn Fn(&Path) -> bool,
-) -> Vec<core_dedup::TrashedVictims> {
-    plans
-        .iter()
-        .map(|p| core_dedup::trash_victims(p, remove))
-        .collect()
-}
-
 /// Publish phase: one lock, `finalize_resolve` per plan, aggregate; per-source re-sync of every
 /// planned victim + orphan hashes at the actual catalog mutation.
 pub(crate) fn publish_bulk(
@@ -270,7 +256,20 @@ pub(crate) fn run_resolve_bulk(st: &AppState) -> Result<usize, String> {
     // held so reused row ids cannot retain another source's caches.
     st.publications.with_mutation(|| st.clear_source_caches());
     let ctx = core_dedup::make_trash_ctx();
-    let trashed = trash_bulk(&run.plans, &|p| ctx.delete(p).is_ok());
+    let trashed: Vec<_> = run
+        .plans
+        .iter()
+        .map(|plan| {
+            core_dedup::trash_victims_checked(
+                plan,
+                &|v| {
+                    st.publications.epoch() == run.epoch
+                        && st.db.lock().is_ok_and(|db| v.current(&db.conn))
+                },
+                &|p| ctx.delete(p).is_ok(),
+            )
+        })
+        .collect();
     let published = publish_bulk(&st.publications, &st.db, run.epoch, &run.plans, &trashed)?;
     match published {
         Publish::Stale => {

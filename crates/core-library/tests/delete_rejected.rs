@@ -19,7 +19,11 @@ fn insert_file(conn: &Connection, dir: &Path, tag: u8, filename: &str) -> i64 {
         "INSERT INTO images(content_hash, file_size, path, original_filename, status,
                             capture_date, imported_at)
          VALUES (?1, 64, ?2, ?3, 'present', 1000, 0)",
-        params![vec![tag; 32], path.display().to_string(), filename],
+        params![
+            &core_raw::content_hash(&[tag; 64])[..],
+            path.display().to_string(),
+            filename
+        ],
     )
     .unwrap();
     conn.last_insert_rowid()
@@ -354,7 +358,7 @@ fn finalize_skips_row_repointed_after_plan() {
     assert!(!dir.join("a.cr3").exists(), "its file was still trashed");
     assert_eq!(
         out.hashes,
-        vec!["02".repeat(32)],
+        vec![core_raw::hex(&core_raw::content_hash(&[2; 64]))],
         "only B's hash is reported"
     );
 
@@ -422,7 +426,7 @@ fn plan_and_trash_files_need_no_lock() {
         TrashTarget {
             id: 1,
             path: dir.join("here.cr3").display().to_string(),
-            hash_hex: "aa".repeat(32),
+            hash_hex: core_raw::hex(&core_raw::content_hash(&[7; 16])),
         },
         TrashTarget {
             id: 2,
@@ -434,11 +438,8 @@ fn plan_and_trash_files_need_no_lock() {
     // No `Db`/`Connection` value exists here; the call compiles and runs regardless.
     let (gone, failed) = trash_files(&targets, &fs_remover());
 
-    assert_eq!(
-        failed, 0,
-        "a missing file counts as already gone, not as a failure"
-    );
-    assert_eq!(gone, targets, "both targets report as gone, unchanged");
+    assert_eq!(failed, 1, "a missing file must keep its catalog row");
+    assert_eq!(gone, targets[..1], "only confirmed removals count");
     assert!(!dir.join("here.cr3").exists());
 
     std::fs::remove_dir_all(&dir).unwrap();

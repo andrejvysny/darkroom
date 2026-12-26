@@ -9,7 +9,7 @@ use core_library::{
     QueryParams, UserLabels,
 };
 use core_pipeline::{DevelopParams, Histogram};
-use core_runtime::export_io::{ensure_not_source, write_atomic_with_policy, write_new_export};
+use core_runtime::export_io::{ensure_not_source, publish_verified, write_atomic_with_policy};
 use core_runtime::presets::{
     self, parse_import, sparse_map, validate_sparse_params, PresetEnvelope,
 };
@@ -443,13 +443,39 @@ pub(crate) fn stored_edit_is_unreadable(stored: Option<&str>) -> bool {
     matches!(stored, Some(json) if serde_json::from_str::<DevelopParams>(json).is_err())
 }
 
+/// Export must distinguish a genuinely unedited photo from a document this
+/// build cannot represent. Develop keeps its recovery UI for the latter.
+fn export_params(
+    conn: &core_db::rusqlite::Connection,
+    image_id: i64,
+) -> Result<DevelopParams, String> {
+    use core_model::document::{EditDocument, ReadStatus};
+    let Some((json, version)) = core_library::edits::get_edit_with_process_version(conn, image_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(DevelopParams::default());
+    };
+    let edit = EditDocument::read(json, version);
+    match (edit.status(),edit.preview()) {
+        (ReadStatus::Supported,Some(params))=>Ok(params.clone()),
+        (status,_)=>Err(format!("Photo {image_id} has an unreadable or unsupported edit ({status:?}). The original edit was preserved.")),
+    }
+}
+
 /// Saved develop params for an image (defaults if none).
 #[tauri::command]
-pub async fn develop_get_edit(app: AppHandle, image_id: i64) -> Result<DevelopParams, String> {
+pub async fn develop_get_edit(
+    app: AppHandle,
+    image_id: i64,
+    for_export: Option<bool>,
+) -> Result<DevelopParams, String> {
     crate::jobs::spawn_fallible(app.clone(), core_app::jobs::JobClass::UserCommand, true, "develop_get_edit",
         move || {
         let st = app.state::<AppState>();
         let db = st.db.lock().map_err(|e| e.to_string())?;
+        if for_export == Some(true) {
+            return export_params(&db.conn, image_id);
+        }
         let params = match core_library::get_edit(&db.conn, image_id).map_err(|e| e.to_string())? {
             Some(json) => serde_json::from_str::<DevelopParams>(&json).unwrap_or_else(|e| {
                 // Don't silently default — surface the parse failure. The stored blob is left intact
@@ -622,14 +648,15 @@ pub async fn develop_preview_jpeg(
         "develop_preview_jpeg",
         move || {
             let st = app.state::<AppState>();
-            let path = {
+            let source = {
                 let db = st.db.lock().map_err(|e| e.to_string())?;
                 core_library::image_by_id(&db.conn, image_id)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "image not found".to_string())?
-                    .path
             };
-            let src = core_raw::source_from_path(Path::new(&path)).map_err(|e| e.to_string())?;
+            let path = source.path;
+            let src = core_raw::source_from_verified_path(Path::new(&path), &source.content_hash)
+                .map_err(|e| e.to_string())?;
             let thumb = core_raw::thumbnail_jpeg(&src, 2560, 85).map_err(|e| e.to_string())?;
             Ok::<_, String>(tauri::ipc::Response::new(thumb.jpeg))
         },
@@ -702,7 +729,8 @@ pub(crate) fn decode_develop(
     // Display-referred images (JPEG/PNG) bypass the scene-referred base tone operator so an unedited
     // image renders as itself. Intrinsic to the file, so derive it here (never trust persisted edits).
     params.display_referred = core_raw::is_display(Path::new(&path));
-    let src = core_raw::source_from_path(Path::new(&path)).map_err(|e| e.to_string())?;
+    let src =
+        core_raw::source_from_verified_path(Path::new(&path), &hash).map_err(|e| e.to_string())?;
     let lin = decode_develop_source(st, &src, &params)?;
     Ok((hash, params, edit_version, lin))
 }
@@ -904,7 +932,7 @@ pub async fn develop_regen_thumb(app: AppHandle, image_id: i64) -> Result<Option
                     core_model::identity::ImageId(image_id),
                     core_runtime::publication::SourceKey {
                         path: source.path,
-                        hash: source.content_hash,
+                        hash: source.content_hash.clone(),
                     },
                     sequence,
                 )
@@ -1095,7 +1123,7 @@ fn ensure_full_render_cache(
             core_model::identity::ImageId(image_id),
             core_runtime::publication::SourceKey {
                 path: source.path.clone(),
-                hash: source.content_hash,
+                hash: source.content_hash.clone(),
             },
             sequence,
         )
@@ -1120,13 +1148,21 @@ fn ensure_full_render_cache(
         Ok(slot.as_ref().is_some_and(|(id, _)| *id == image_id))
     };
     let _claim = match claim_decode(st, (image_id, false), present, &superseded)? {
-        ClaimOutcome::Warm => return Ok(true),
+        ClaimOutcome::Warm => {
+            st.verified_source
+                .lock()
+                .map_err(|e| e.to_string())?
+                .check(Path::new(&source.path), &source.content_hash)
+                .map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
         ClaimOutcome::Superseded => return Ok(false),
         ClaimOutcome::Decode(claim) => claim,
     };
     {
         let path = source.path;
-        let src = core_raw::source_from_path(Path::new(&path)).map_err(|e| e.to_string())?;
+        let src = core_raw::source_from_verified_path(Path::new(&path), &source.content_hash)
+            .map_err(|e| e.to_string())?;
         let t = Instant::now();
         let lin = core_raw::develop_linear(&src)
             .map_err(|e| e.to_string())?
@@ -1176,7 +1212,7 @@ fn ensure_preview_render_cache(
             core_model::identity::ImageId(image_id),
             core_runtime::publication::SourceKey {
                 path: source.path.clone(),
-                hash: source.content_hash,
+                hash: source.content_hash.clone(),
             },
             sequence,
         )
@@ -1192,7 +1228,14 @@ fn ensure_preview_render_cache(
         Ok(slot.as_ref().is_some_and(|(id, _)| *id == image_id))
     };
     let _claim = match claim_decode(st, (image_id, true), present, &superseded)? {
-        ClaimOutcome::Warm => return Ok(true),
+        ClaimOutcome::Warm => {
+            st.verified_source
+                .lock()
+                .map_err(|e| e.to_string())?
+                .check(Path::new(&source.path), &source.content_hash)
+                .map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
         ClaimOutcome::Superseded => return Ok(false),
         ClaimOutcome::Decode(claim) => claim,
     };
@@ -1205,11 +1248,19 @@ fn ensure_preview_render_cache(
             .map_err(|e| e.to_string())?
             .get(image_id);
         let lin = match cached {
-            Some(lin) => lin,
+            Some(lin) => {
+                st.verified_source
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .check(Path::new(&source.path), &source.content_hash)
+                    .map_err(|e| e.to_string())?;
+                lin
+            }
             None => {
                 let path = source.path;
                 let src =
-                    core_raw::source_from_path(Path::new(&path)).map_err(|e| e.to_string())?;
+                    core_raw::source_from_verified_path(Path::new(&path), &source.content_hash)
+                        .map_err(|e| e.to_string())?;
                 let t = Instant::now();
                 let lin = std::sync::Arc::new(
                     core_raw::develop_linear_preview(&src).map_err(|e| e.to_string())?,
@@ -1554,9 +1605,24 @@ fn ensure_export_destination(st: &AppState, dest: &Path) -> Result<(), String> {
     ensure_not_source(dest, &sources)
 }
 
+/// Reserve a cancellation token before any photo can enter the job queue.
+#[tauri::command]
+pub fn begin_export_batch(app: AppHandle) -> Result<u32, String> {
+    app.state::<core_runtime::export_batch::ExportBatches>()
+        .begin()
+}
+
+/// Stop an active batch, or retire its token after the last result.
+#[tauri::command]
+pub fn end_export_batch(app: AppHandle, batch_id: u32) -> Result<(), String> {
+    app.state::<core_runtime::export_batch::ExportBatches>()
+        .end(batch_id)
+}
+
 /// Export a single image at full resolution through the develop pipeline to `dest`.
 /// `format` is "png" or "jpeg". Originals are never modified.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn export_image(
     app: AppHandle,
     image_id: i64,
@@ -1564,7 +1630,15 @@ pub async fn export_image(
     format: String,
     dest: String,
     quality: Option<u8>,
+    expected_source: Option<(String, String)>,
+    batch_id: Option<u32>,
 ) -> Result<(), String> {
+    let cancel = batch_id
+        .map(|id| {
+            app.state::<core_runtime::export_batch::ExportBatches>()
+                .flag(id)
+        })
+        .transpose()?;
     // JPEG encoder quality (1..=100); default 92 when unset. Ignored for PNG.
     let quality = quality.unwrap_or(92).clamp(1, 100);
     crate::jobs::spawn_fallible(
@@ -1574,24 +1648,63 @@ pub async fn export_image(
         "export_image",
         move || {
             let st = app.state::<AppState>();
+            let stopped = || {
+                st.workers.is_stopping()
+                    || cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            };
+            let check = || {
+                if stopped() {
+                    Err("Export cancelled".to_owned())
+                } else {
+                    Ok(())
+                }
+            };
+            check()?;
             ensure_export_destination(st.inner(), Path::new(&dest))?;
             let gpu = st
                 .gpu
                 .as_ref()
                 .ok_or_else(|| "GPU export unavailable".to_string())?;
 
-            let path = {
+            let sequence = st.publications.sequence();
+            let source = {
                 let db = st.db.lock().map_err(|e| e.to_string())?;
+                // Direct IPC callers must also fail closed on unreadable edits.
+                export_params(&db.conn, image_id)?;
                 core_library::image_by_id(&db.conn, image_id)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "image not found".to_string())?
-                    .path
             };
+            if expected_source
+                .as_ref()
+                .is_some_and(|(path, hash)| path != &source.path || hash != &source.content_hash)
+            {
+                return Err(
+                    "The selected source changed. Reselect the photo before exporting.".to_string(),
+                );
+            }
+            let token = st
+                .publications
+                .capture_at(
+                    core_model::identity::ImageId(image_id),
+                    core_runtime::publication::SourceKey {
+                        path: source.path.clone(),
+                        hash: source.content_hash.clone(),
+                    },
+                    sequence,
+                )
+                .map_err(|_| "Source changed before export".to_string())?;
+            let path = source.path;
             params.display_referred = core_raw::is_display(Path::new(&path));
 
-            let src = core_raw::source_from_path(Path::new(&path)).map_err(|e| e.to_string())?;
+            check()?;
+            let src = core_raw::source_from_verified_path(Path::new(&path), &source.content_hash)
+                .map_err(|e| e.to_string())?;
             // When denoise is enabled for this image, export from the full-res denoised source (raw-domain
             // denoise + amount blend) instead of the plain develop.
+            check()?;
             let lin = decode_develop_source(st.inner(), &src, &params)?;
             // Full-res export needs a source-sized GPU texture — fail with a clear message instead of
             // an opaque pipeline error. (Tiled/downscaled export for oversized sources is a follow-up.)
@@ -1602,7 +1715,9 @@ pub async fn export_image(
                     lin.width, lin.height
                 ));
             }
+            check()?;
             let ai_covs = required_ai_coverages(st.inner(), image_id, &params)?;
+            check()?;
             let (rgba, cw, ch) = render_linear_cropped(gpu, &lin, &params, &ai_covs)?;
 
             // Border / frame composite (solid color + optional pad-to-aspect). A CPU post-step outside
@@ -1620,6 +1735,7 @@ pub async fn export_image(
                 (rgba, cw, ch)
             };
 
+            check()?;
             let bytes = match format.to_lowercase().as_str() {
                 "png" => core_pipeline::rgba8_to_png(&rgba, ow, oh),
                 "jpeg" | "jpg" => core_pipeline::rgba8_to_jpeg(&rgba, ow, oh, quality),
@@ -1627,8 +1743,16 @@ pub async fn export_image(
             }
             .map_err(|e| e.to_string())?;
 
-            ensure_export_destination(st.inner(), Path::new(&dest))?;
-            write_new_export(Path::new(&dest), &bytes)?;
+            if !publish_verified(
+                &st.publications,
+                &token,
+                &st.db,
+                Path::new(&dest),
+                &bytes,
+                stopped,
+            )? {
+                return Err("Export cancelled".into());
+            }
             // Export is the strongest edit-quality endorsement — log it (best-effort, separate lock).
             crate::events::log_event(
                 st.inner(),
@@ -1738,7 +1862,10 @@ pub async fn cull_set_rating(
             let st = app.state::<AppState>();
             let _publication = st.publications.mutation_guard();
             let db = st.db.lock().map_err(|e| e.to_string())?;
-            core_library::set_rating(&db.conn, image_id, stars).map_err(|e| e.to_string())?;
+            core_library::outbox::change_metadata(&db.conn, &[image_id], |conn| {
+                core_library::set_rating(conn, image_id, stars)
+            })
+            .map_err(|e| e.to_string())?;
             sync_sidecar(st.inner(), image_id);
             let mut event = core_library::Event {
                 event_type: "culling.rate".into(),
@@ -1777,7 +1904,10 @@ pub async fn cull_set_flag(
             let st = app.state::<AppState>();
             let _publication = st.publications.mutation_guard();
             let db = st.db.lock().map_err(|e| e.to_string())?;
-            core_library::set_flag(&db.conn, image_id, &flag).map_err(|e| e.to_string())?;
+            core_library::outbox::change_metadata(&db.conn, &[image_id], |conn| {
+                core_library::set_flag(conn, image_id, &flag)
+            })
+            .map_err(|e| e.to_string())?;
             sync_sidecar(st.inner(), image_id);
             let mut event = core_library::Event {
                 event_type: flag_event_type(&flag).into(),
@@ -1816,8 +1946,10 @@ pub async fn cull_set_label(
             let st = app.state::<AppState>();
             let _publication = st.publications.mutation_guard();
             let db = st.db.lock().map_err(|e| e.to_string())?;
-            core_library::set_label(&db.conn, image_id, label.as_deref())
-                .map_err(|e| e.to_string())?;
+            core_library::outbox::change_metadata(&db.conn, &[image_id], |conn| {
+                core_library::set_label(conn, image_id, label.as_deref())
+            })
+            .map_err(|e| e.to_string())?;
             sync_sidecar(st.inner(), image_id);
             let mut event = core_library::Event {
                 event_type: "culling.label".into(),
@@ -2059,8 +2191,10 @@ pub async fn keyword_add_to_image(
             let st = app.state::<AppState>();
             let _publication = st.publications.mutation_guard();
             let db = st.db.lock().map_err(|e| e.to_string())?;
-            let row = core_library::add_keyword_to_image(&db.conn, image_id, &name)
-                .map_err(|e| e.to_string())?;
+            let row = core_library::outbox::change_metadata(&db.conn, &[image_id], |conn| {
+                core_library::add_keyword_to_image(conn, image_id, &name)
+            })
+            .map_err(|e| e.to_string())?;
             sync_sidecar(st.inner(), image_id);
             Ok(row)
         },
@@ -2084,8 +2218,10 @@ pub async fn keyword_add_to_images(
             let st = app.state::<AppState>();
             let _publication = st.publications.mutation_guard();
             let db = st.db.lock().map_err(|e| e.to_string())?;
-            let row = core_library::add_keyword_to_images(&db.conn, &image_ids, &name)
-                .map_err(|e| e.to_string())?;
+            let row = core_library::outbox::change_metadata(&db.conn, &image_ids, |conn| {
+                core_library::add_keyword_to_images(conn, &image_ids, &name)
+            })
+            .map_err(|e| e.to_string())?;
             sync_sidecars(st.inner(), &image_ids);
             Ok(row)
         },
@@ -2109,8 +2245,10 @@ pub async fn keyword_remove_from_image(
             let st = app.state::<AppState>();
             let _publication = st.publications.mutation_guard();
             let db = st.db.lock().map_err(|e| e.to_string())?;
-            core_library::remove_keyword_from_image(&db.conn, image_id, keyword_id)
-                .map_err(|e| e.to_string())?;
+            core_library::outbox::change_metadata(&db.conn, &[image_id], |conn| {
+                core_library::remove_keyword_from_image(conn, image_id, keyword_id)
+            })
+            .map_err(|e| e.to_string())?;
             sync_sidecar(st.inner(), image_id);
             Ok(())
         },
@@ -2515,75 +2653,7 @@ pub async fn dedup_scan_perceptual(
 
 // ---------- Import ----------
 
-/// Metadata to apply to every freshly-imported row (Lightroom "Apply During Import"). All optional.
-#[derive(Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportOptions {
-    /// Star rating 0–5 to stamp on imported images.
-    pub rating: Option<i64>,
-    /// Flag ("pick" | "reject"); "none"/absent leaves it unset.
-    pub flag: Option<String>,
-    /// Keyword names to attach (created on demand).
-    #[serde(default)]
-    pub keywords: Vec<String>,
-    /// Existing collection to add the batch to.
-    pub collection_id: Option<i64>,
-    /// New collection name (created when `collection_id` is absent).
-    pub new_collection: Option<String>,
-}
-
-/// Apply on-import options to the freshly-added rows under one brief lock (reuses the same
-/// core-library batch fns that back the cull / keyword / collection IPC commands), fenced on the
-/// catalog generation the import started on. A catalog replaced underneath the import holds none of
-/// these rows, so a stale epoch is not an error — there is simply nothing to apply.
-fn apply_import_options(
-    st: &AppState,
-    ids: &[i64],
-    opts: &ImportOptions,
-    epoch: core_model::identity::CatalogEpoch,
-) -> Result<(), String> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    // Lock order: publication gate before the catalog lock.
-    match st.publications.with_epoch(epoch, || -> Result<(), String> {
-        let mut db = st.db.lock().map_err(|e| e.to_string())?;
-        if let Some(stars) = opts.rating {
-            core_library::set_rating_many(&mut db.conn, ids, stars).map_err(|e| e.to_string())?;
-        }
-        if let Some(flag) = opts.flag.as_deref() {
-            if flag != "none" && !flag.is_empty() {
-                core_library::set_flag_many(&mut db.conn, ids, flag).map_err(|e| e.to_string())?;
-            }
-        }
-        for kw in &opts.keywords {
-            let kw = kw.trim();
-            if !kw.is_empty() {
-                core_library::add_keyword_to_images(&db.conn, ids, kw)
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-        let collection_id = match (opts.collection_id, opts.new_collection.as_deref()) {
-            (Some(id), _) => Some(id),
-            (None, Some(name)) if !name.trim().is_empty() => Some(
-                core_library::create_collection(&db.conn, name.trim(), false, None)
-                    .map_err(|e| e.to_string())?,
-            ),
-            _ => None,
-        };
-        if let Some(cid) = collection_id {
-            core_library::add_images_to_collection(&db.conn, cid, ids)
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }) {
-        Ok(applied) => applied,
-        Err(core_runtime::publication::Stale) => {
-            tracing::warn!("catalog replaced during import; options skipped");
-            Ok(())
-        }
-    }
-}
+pub use core_import::ImportOptions;
 
 /// Fast import listing: enumerate the RAW files under `source` from filesystem metadata only — NO
 /// catalog access, hashing, decode, or thumbnail work — so a full card lists in milliseconds. Every
@@ -2738,14 +2808,12 @@ pub async fn import_commit(
             // returns (success or error), which runs one deferred watcher sync if one was suppressed.
             let _import_guard = crate::watch::ImportGuard::new(app2.clone());
             let progress_app = app2.clone();
-            // Buffer freshly-imported rows (flush with progress for live grid append) and collect their
-            // ids for the on-import options pass (single-threaded blocking import → RefCell is enough).
+            // Buffer freshly-imported rows (flush with progress for live grid append).
             let pending = std::cell::RefCell::new(Vec::<core_library::ImageRow>::new());
-            let added_ids = std::cell::RefCell::new(Vec::<i64>::new());
             // Cooperative cancellation (job cancel / app shutdown) plus the catalog generation the
             // run started on, which every catalog commit below is fenced on.
             let control = crate::import_control::HostImportControl::new(&st, ctx);
-            let stats = core_import::import_files(
+            let stats = core_import::import_files_with_options(
                 &st.db,
                 &st.thumbs,
                 Path::new(&source),
@@ -2754,9 +2822,9 @@ pub async fn import_commit(
                 Path::new(&dest),
                 pairing,
                 None,
+                &options,
                 |done, total, added| {
                     if let Some(row) = added {
-                        added_ids.borrow_mut().push(row.id);
                         pending.borrow_mut().push(row.clone());
                     }
                     // Flush on completion, a full batch, or every 4th file (keeps the counter live even
@@ -2774,7 +2842,6 @@ pub async fn import_commit(
             )
             .map_err(|e| e.to_string())?;
 
-            apply_import_options(&st, &added_ids.into_inner(), &options, control.epoch())?;
             enforce_thumb_cap(&st);
             // Always report the run: an interrupted one still has committed rows the grid must show.
             let _ = app2.emit("import:done", &stats);
@@ -4089,6 +4156,50 @@ pub async fn image_pair_unlink(app: AppHandle, secondary_id: i64) -> Result<(), 
     .map_err(|e| e.to_string())?
 }
 
+/// Choose one copy when an external rename leaves several possible matches.
+#[tauri::command]
+pub async fn locate_original(
+    app: AppHandle,
+    image_id: i64,
+    source: (String, String),
+    selected: String,
+) -> Result<(), String> {
+    let generation = app
+        .state::<AppState>()
+        .publication
+        .idle_generation()
+        .ok_or("Import in progress. Try locating the original when it finishes.")?;
+    crate::jobs::spawn_fallible(
+        app.clone(),
+        core_app::jobs::JobClass::UserCommand,
+        true,
+        "locate_original",
+        move || {
+            let st = app.state::<AppState>();
+            let stopped =
+                || st.workers.is_stopping() || st.publication.idle_generation() != Some(generation);
+            core_runtime::relink::choose(
+                &st.db,
+                &st.publications,
+                &stopped,
+                core_runtime::relink::Choice {
+                    id: image_id,
+                    source: core_runtime::publication::SourceKey {
+                        path: source.0,
+                        hash: source.1,
+                    },
+                    selected: selected.into(),
+                },
+            )?;
+            st.publications.with_mutation(|| st.clear_source_caches());
+            let _ = app.emit("library:changed", ());
+            Ok::<_, String>(())
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Write a sidecar (`<raw>.json`: edits + rating + keywords) next to every present RAW — migrates an
 /// existing catalog onto the durable on-disk format. Returns the count written.
 #[tauri::command]
@@ -4100,15 +4211,14 @@ pub async fn sidecars_write_all(app: AppHandle) -> Result<usize, String> {
         "sidecars_write_all",
         move || {
             let st = app.state::<AppState>();
-            let db = st.db.lock().map_err(|e| e.to_string())?;
-            core_library::write_all_sidecars(&db.conn).map_err(|e| e.to_string())
+            core_runtime::sidecar::bulk::write(&st.publications, &st.db)
         },
     )
     .await
     .map_err(|e| e.to_string())?
 }
 
-/// Force-apply every present image's sidecar back into the catalog (recover edits/ratings/keywords
+/// Restore sidecars only for blank rows (recover edits/ratings/keywords
 /// after a catalog loss or when moving between machines). Returns the count hydrated.
 #[tauri::command]
 pub async fn sidecars_rebuild(app: AppHandle) -> Result<usize, String> {
@@ -4119,8 +4229,9 @@ pub async fn sidecars_rebuild(app: AppHandle) -> Result<usize, String> {
         "sidecars_rebuild",
         move || {
             let st = app.state::<AppState>();
-            let db = st.db.lock().map_err(|e| e.to_string())?;
-            core_library::rebuild_from_sidecars(&db.conn).map_err(|e| e.to_string())
+            let count = core_runtime::sidecar::bulk::rebuild(&st.publications, &st.db)?;
+            let _ = app.emit("library:changed", ());
+            Ok::<_, String>(count)
         },
     )
     .await
@@ -5357,7 +5468,8 @@ mod develop_edit_tests {
 
 #[cfg(test)]
 mod export_tests {
-    use super::{ensure_not_source, write_atomic, write_new_export};
+    use super::{ensure_not_source, write_atomic};
+    use core_runtime::export_io::write_new_export;
     use std::path::PathBuf;
 
     fn tempdir(tag: &str) -> PathBuf {

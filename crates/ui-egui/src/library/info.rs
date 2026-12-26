@@ -43,6 +43,11 @@ pub(crate) fn show(
                         histogram_box(ui, row, histogram);
                         let missing = thumbs.presence(row) == Presence::Missing;
                         metadata(ui, row, missing);
+                        if missing && ui.button("Locate original…")
+                            .on_hover_text("Choose an exact copy inside a watched folder. The original path must be empty.")
+                            .clicked() {
+                            lib.locate_original=Some(row.clone());
+                        }
                         info_tags::show(ui, snapshot, ImageId(row.id), lib, commands);
                     });
             });

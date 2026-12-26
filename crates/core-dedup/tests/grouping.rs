@@ -28,7 +28,12 @@ fn insert(db: &Db, hash: &[u8], fp: Option<&[u8]>, path: &str) {
 #[test]
 fn groups_byte_and_capture_then_resolve() {
     let db = Db::open_in_memory().unwrap();
-    let (h1, h2, h3, h4) = ([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]);
+    let (h1, h2, h3, h4) = (
+        core_raw::content_hash(b"copy"),
+        [2u8; 32],
+        [3u8; 32],
+        [4u8; 32],
+    );
     let (fp_a, fp_b, fp_u) = ([9u8; 32], [8u8; 32], [7u8; 32]);
 
     // Byte-identical pair (same hash + same fingerprint). Real temp paths: the keeper file must
@@ -51,19 +56,15 @@ fn groups_byte_and_capture_then_resolve() {
     assert_eq!(cap.len(), 2, "fp_a group + fp_b group");
     assert!(cap.iter().all(|g| g.images.len() == 2));
 
-    // Resolve the byte-identical group: keep first, trash second. The keeper file is created on
-    // disk (resolve never trashes while the keeper is absent); the victim's path doesn't exist,
-    // so the Trash step is skipped and only the catalog row is removed.
     let keep = byte[0].images[0].id;
     let drop = byte[0].images[1].id;
-    let keep_path: String = db
-        .conn
-        .query_row("SELECT path FROM images WHERE id=?1", params![keep], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    std::fs::write(&keep_path, b"copy").unwrap();
-    let res = core_dedup::resolve(&db.conn, keep, &[drop]).unwrap();
+    for name in ["a1.cr3", "a2.cr3"] {
+        std::fs::write(dir.join(name), b"copy").unwrap();
+    }
+    let res = core_dedup::resolve_with(&db.conn, keep, &[drop], &|p| {
+        std::fs::remove_file(p).is_ok()
+    })
+    .unwrap();
     assert_eq!(res.trashed, 1);
     assert_eq!(res.trashed_hashes.len(), 1, "one trashed hash reported");
 
@@ -317,24 +318,20 @@ fn perceptual_ignores_missing_capture_date() {
 #[test]
 fn auto_resolve_keeps_one_per_byte_group() {
     let db = Db::open_in_memory().unwrap();
-    let (h1, h2) = ([1u8; 32], [2u8; 32]);
     let dir = scratch_dir("auto-resolve");
-    // Group 1: three identical; Group 2: two identical. All sizes tie, so pick_keeper keeps the
-    // lowest id per group (g1a, g2a) — those keeper files must exist on disk or nothing trashes;
-    // the victim files stay absent so the real Trash is never touched.
-    let p = |n: &str| dir.join(n).to_str().unwrap().to_string();
     for n in ["g1a.cr3", "g1b.cr3", "g1c.cr3", "g2a.cr3", "g2b.cr3"] {
+        let bytes = &n.as_bytes()[..2];
+        let path = dir.join(n);
+        std::fs::write(&path, bytes).unwrap();
         insert(
             &db,
-            if n.starts_with("g1") { &h1 } else { &h2 },
+            &core_raw::content_hash(bytes),
             None,
-            &p(n),
+            path.to_str().unwrap(),
         );
     }
-    std::fs::write(dir.join("g1a.cr3"), b"copy").unwrap();
-    std::fs::write(dir.join("g2a.cr3"), b"copy").unwrap();
-
-    let res = core_dedup::auto_resolve_byte_identical(&db.conn).unwrap();
+    let res =
+        core_dedup::auto_resolve_with(&db.conn, &|p| std::fs::remove_file(p).is_ok()).unwrap();
     assert_eq!(res.trashed, 3, "2 + 1 duplicates trashed");
 
     let count: i64 = db

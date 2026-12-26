@@ -25,4 +25,10 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 rfd = { version = "0.16", default-features = false }
 
 [dev-dependencies]
+tempfile = "3"
 core-db = { path = "../../crates/core-db" }
+
+# Use the desktop portal for Linux tests and development builds. Other hosts
+# keep their native dialog implementation and dependency set.
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { version = "0.16", default-features = false, features = ["xdg-portal", "tokio"] }

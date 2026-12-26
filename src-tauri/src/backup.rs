@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Runtime};
 
 /// Rotated backups to keep on disk.
 const KEEP: usize = 7;
@@ -22,11 +22,7 @@ pub struct BackupStatus {
 }
 
 fn backups_dir<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
-    Ok(app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("app_data_dir: {e}"))?
-        .join("backups"))
+    Ok(crate::data_dir(app)?.join("backups"))
 }
 
 fn status_for(dir: &std::path::Path) -> BackupStatus {
@@ -97,11 +93,7 @@ pub fn maybe_backup_on_startup<R: Runtime + 'static>(app: AppHandle<R>) {
 fn backup_connection<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Result<core_db::rusqlite::Connection, String> {
-    let path = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("catalog.db");
+    let path = crate::data_dir(app)?.join("catalog.db");
     let conn = core_db::rusqlite::Connection::open_with_flags(
         path,
         core_db::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,

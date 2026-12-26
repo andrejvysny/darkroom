@@ -49,8 +49,14 @@ impl PublicationFence {
         self.active.load(Ordering::SeqCst) > 0
     }
 
+    /// Background workers recheck this while holding the catalog lock before committing.
+    pub(crate) fn idle_generation(&self) -> Option<u64> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        (!self.is_active()).then_some(generation)
+    }
+
     fn snapshot<T>(&self, _guard: &MutexGuard<'_, T>) -> Option<u64> {
-        (!self.is_active()).then(|| self.generation.load(Ordering::SeqCst))
+        self.idle_generation()
     }
 
     fn is_current<T>(&self, guard: &MutexGuard<'_, T>, generation: u64) -> bool {
@@ -187,6 +193,7 @@ pub fn spawn_watcher(app: AppHandle) -> Option<RecommendedWatcher> {
 /// Run a startup reconcile (catch changes made while the app was closed) and notify the UI.
 pub fn reconcile_on_launch(app: &AppHandle) {
     reconcile_status(app);
+    recover_moves(app);
     let _ = app.emit("library:changed", ());
 }
 
@@ -215,6 +222,7 @@ pub(crate) fn sync<R: Runtime>(app: &AppHandle<R>) {
     }
 
     let mut changed = reconcile_status(app);
+    changed |= recover_moves(app);
     for root in watched_roots(app) {
         if st.workers.is_stopping() {
             break;
@@ -226,19 +234,53 @@ pub(crate) fn sync<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+fn recover_moves<R: Runtime>(app: &AppHandle<R>) -> bool {
+    let st = app.state::<AppState>();
+    let generation = st.publication.generation.load(Ordering::SeqCst);
+    let stopped = || {
+        st.workers.is_stopping()
+            || st.publication.is_active()
+            || st.publication.generation.load(Ordering::SeqCst) != generation
+    };
+    if stopped() {
+        return false;
+    }
+    match core_runtime::relink::recover(&st.db, &st.publications, &stopped) {
+        Ok(n) if n > 0 => {
+            st.publications.with_mutation(|| st.clear_source_caches());
+            true
+        }
+        Err(error) => {
+            tracing::warn!(%error,"Photo relink deferred");
+            false
+        }
+        _ => false,
+    }
+}
+
 fn reconcile_status<R: Runtime>(app: &AppHandle<R>) -> bool {
     let st = app.state::<AppState>();
-    let (generation, rows): (u64, Vec<(i64, String, String)>) = {
+    let (generation, rows) = {
         let Ok(db) = st.db.lock() else { return false };
         let Some(generation) = st.publication.snapshot(&db) else {
             drop(db);
             request_resync(app);
             return false;
         };
-        let Ok(mut stmt) = db.conn.prepare("SELECT id, path, status FROM images") else {
+        let Ok(mut stmt) = db
+            .conn
+            .prepare("SELECT id, path, status, lower(hex(content_hash)) FROM images")
+        else {
             return false;
         };
-        let Ok(rows) = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) else {
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        }) else {
             return false;
         };
         let mut snapshot = Vec::new();
@@ -253,15 +295,24 @@ fn reconcile_status<R: Runtime>(app: &AppHandle<R>) -> bool {
         (generation, snapshot)
     };
     let mut changes = Vec::new();
-    for (id, path, status) in rows {
-        if st.workers.is_stopping() {
+    {
+        // Only this background scan takes the stamp cache. A folder notification
+        // need not read every unchanged RAW again. Never hold the DB mutex here.
+        let Ok(mut stamps) = st.watcher_sources.lock() else {
             return false;
-        }
-        let exists = Path::new(&path).exists();
-        match (status.as_str(), exists) {
-            ("present", false) => changes.push((id, path, status, "missing".to_string())),
-            ("missing", true) => changes.push((id, path, status, "present".to_string())),
-            _ => {}
+        };
+        let mut previous = std::mem::take(&mut *stamps);
+        for (id, path, status, hash) in rows {
+            if st.workers.is_stopping() {
+                return false;
+            }
+            let mut stamp = previous.remove(&id).unwrap_or_default();
+            let state =
+                core_library::reconcile::SourceStatus::check(Path::new(&path), &hash, &mut stamp);
+            stamps.insert(id, stamp);
+            if let Some(new) = state.transition(&status) {
+                changes.push((id, path, status, new.to_owned(), hash));
+            }
         }
     }
     if changes.is_empty() {
@@ -331,19 +382,19 @@ fn identity_of(tx: &core_db::rusqlite::Transaction<'_>, id: i64) -> Option<Sourc
 /// `AppHandle`; production passes the worker-stop flag and [`identity_of`].
 fn apply_status_updates(
     tx: &core_db::rusqlite::Transaction<'_>,
-    changes: &[(i64, String, String, String)],
+    changes: &[(i64, String, String, String, String)],
     stopping: &dyn Fn() -> bool,
     identity: &dyn Fn(&core_db::rusqlite::Transaction<'_>, i64) -> Option<SourceKey>,
 ) -> Option<Vec<AppliedStatusChange>> {
     let mut applied = Vec::new();
-    for (id, path, old, new) in changes {
+    for (id, path, old, new, hash) in changes {
         if stopping() {
             return None;
         }
         if tx
             .execute(
-                "UPDATE images SET status=?1 WHERE id=?2 AND path=?3 AND status=?4",
-                core_db::rusqlite::params![new, id, path, old],
+                "UPDATE images SET status=?1 WHERE id=?2 AND path=?3 AND status=?4 AND lower(hex(content_hash))=?5",
+                core_db::rusqlite::params![new, id, path, old,hash],
             )
             .unwrap_or(0)
             > 0

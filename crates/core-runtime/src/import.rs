@@ -1,5 +1,5 @@
 //! Native import service: lists a source folder, runs the background duplicate scan, commits an
-//! import with progress and Stop, and applies the post-import marks.
+//! import with progress and Stop, and commits import marks with each image.
 //!
 //! Import is long-running file IO, so it never runs on the ordered catalog lane. The service owns at
 //! most one commit worker plus any number of (cancelled, soon-to-finish) listing workers, and
@@ -10,10 +10,9 @@
 use crate::catalog::{CatalogAdapter, SharedDb};
 use crate::preview::PreviewHandle;
 use core_app::import::{
-    FileStatus, ImportFile, ImportMode, ImportOptions, ImportPhase, ImportPlan, ImportReport,
-    ImportRequest, ImportView, Pairing,
+    FileStatus, ImportFile, ImportMode, ImportPhase, ImportPlan, ImportReport, ImportRequest,
+    ImportView, Pairing,
 };
-use core_app::workflow::CullFlag;
 use core_app::AppError;
 use core_import::{ImportControl, NoSourceEvents, SourceEvents, SourceStatus};
 use core_library::ThumbCache;
@@ -632,7 +631,14 @@ impl ImportJob {
             generation: self.generation,
         };
         let added = RefCell::new(Vec::<i64>::new());
-        let stats = core_import::import_files(
+        let options = core_import::ImportOptions {
+            rating: plan.options.rating.map(i64::from),
+            flag: plan.options.flag.map(|flag| flag.as_str().to_string()),
+            keywords: plan.options.keywords.clone(),
+            collection_id: plan.options.collection_id,
+            new_collection: plan.options.new_collection.clone(),
+        };
+        let stats = core_import::import_files_with_options(
             db,
             &self.thumbs,
             &plan.source,
@@ -641,6 +647,7 @@ impl ImportJob {
             &self.destination,
             engine_pairing(plan.pairing),
             Some(self.preview_edge),
+            &options,
             |done, total, row| {
                 if let Some(row) = row {
                     added.borrow_mut().push(row.id);
@@ -664,25 +671,18 @@ impl ImportJob {
                 previews.enqueue_back(&added);
             }
         }
-        // A stopped run keeps what it committed, and those rows get the marks the user asked for:
-        // skipping them would silently import unmarked photos.
-        let options_error = if added.is_empty() || !self.catalog.is_current(self.generation) {
-            None
-        } else {
-            apply_options(db, &added, &plan.options).err()
-        };
         Ok(ImportReport {
             session_id: stats.session_id,
             total: stats.total,
             added: stats.added,
             skipped: stats.skipped,
             failed: stats.failed,
+            failures: stats.failures,
             source_retained: stats.source_retained,
             paired: stats.paired,
             unsupported: stats.unsupported,
             not_processed: stats.not_processed,
             interrupted: stats.interrupted,
-            options_error,
         })
     }
 }
@@ -700,42 +700,6 @@ fn engine_pairing(pairing: Pairing) -> core_import::Pairing {
         Pairing::Pair => core_import::Pairing::Pair,
         Pairing::Standalone => core_import::Pairing::Standalone,
     }
-}
-
-/// Rating / flag / keywords / collection for the freshly added rows, under one brief catalog lock.
-fn apply_options(db: &SharedDb, ids: &[i64], options: &ImportOptions) -> Result<(), String> {
-    let mut guard = db.lock().map_err(|e| e.to_string())?;
-    if let Some(stars) = options.rating {
-        core_library::set_rating_many(&mut guard.conn, ids, i64::from(stars))
-            .map_err(|e| e.to_string())?;
-    }
-    match options.flag {
-        Some(flag @ (CullFlag::Pick | CullFlag::Reject)) => {
-            core_library::set_flag_many(&mut guard.conn, ids, flag.as_str())
-                .map_err(|e| e.to_string())?;
-        }
-        Some(CullFlag::None) | None => {}
-    }
-    for keyword in &options.keywords {
-        let keyword = keyword.trim();
-        if !keyword.is_empty() {
-            core_library::add_keyword_to_images(&guard.conn, ids, keyword)
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    let collection = match (options.collection_id, options.new_collection.as_deref()) {
-        (Some(id), _) => Some(id),
-        (None, Some(name)) if !name.trim().is_empty() => Some(
-            core_library::create_collection(&guard.conn, name.trim(), false, None)
-                .map_err(|e| e.to_string())?,
-        ),
-        _ => None,
-    };
-    if let Some(collection) = collection {
-        core_library::add_images_to_collection(&guard.conn, collection, ids)
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

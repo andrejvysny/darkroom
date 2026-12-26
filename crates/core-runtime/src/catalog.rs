@@ -213,17 +213,17 @@ impl CatalogPort for CatalogAdapter {
         self.read(|db| core_library::get_edit_with_process_version(&db.conn, image_id))
     }
     fn set_cull(&self, image_id: i64, change: CullChange) -> Result<(), AppError> {
-        // Fenced, but no `sidecar_outbox` intent: the rating/flag/label half of a sidecar rides in
-        // the row the next edit save enqueues, so a drain must not publish across this commit.
         let _publications = self.publications.mutation_guard();
-        self.read(|db| match change {
-            CullChange::Rating(stars) => {
-                core_library::set_rating(&db.conn, image_id, i64::from(stars))
-            }
-            CullChange::Flag(flag) => core_library::set_flag(&db.conn, image_id, flag.as_str()),
-            CullChange::Label(label) => {
-                core_library::set_label(&db.conn, image_id, label.map(ColorLabel::as_str))
-            }
+        self.read(|db| {
+            core_library::outbox::change_metadata(&db.conn, &[image_id], |conn| match change {
+                CullChange::Rating(stars) => {
+                    core_library::set_rating(conn, image_id, i64::from(stars))
+                }
+                CullChange::Flag(flag) => core_library::set_flag(conn, image_id, flag.as_str()),
+                CullChange::Label(label) => {
+                    core_library::set_label(conn, image_id, label.map(ColorLabel::as_str))
+                }
+            })
         })
     }
     fn keywords(&self) -> Result<Vec<KeywordRow>, AppError> {
@@ -362,9 +362,11 @@ pub(crate) fn mirror_status_of(
     image_id: i64,
 ) -> Result<MirrorStatus, LibError> {
     Ok(match core_library::mirror_state(conn, image_id)? {
-        Some(state) if state.mirrored_revision >= state.revision => MirrorStatus::Mirrored {
-            revision: CatalogRevision(state.revision),
-        },
+        Some(state) if !state.pending && state.mirrored_revision >= state.revision => {
+            MirrorStatus::Mirrored {
+                revision: CatalogRevision(state.revision),
+            }
+        }
         Some(MirrorState {
             last_error: Some(error),
             ..
@@ -392,24 +394,30 @@ impl CatalogAdapter {
                 .map_err(|e| AppError::Catalog(e.to_string().into()))?;
             core_library::plan_delete_rejected(&db.conn, params).map_err(library_error)?
         };
-        let (gone, failed) = match &self.trash {
-            Some(remove) => core_library::trash::trash_files(&plan.targets, remove.as_ref()),
-            None => {
-                let ctx = core_library::trash::make_trash_ctx();
-                core_library::trash::trash_files(&plan.targets, &move |p| ctx.delete(p).is_ok())
-            }
-        };
+        let ctx = core_library::trash::make_trash_ctx();
+        let (gone, errors) = core_library::trash::trash_checked(
+            &plan.targets,
+            &|target| {
+                self.is_current(generation)
+                    && database.lock().is_ok_and(|db| target.current(&db.conn))
+            },
+            &|path| match &self.trash {
+                Some(remove) => remove(path),
+                None => ctx.delete(path).is_ok(),
+            },
+        );
         if !self.is_current(generation) {
             return Err(AppError::Stale);
         }
-        let result = {
+        let mut result = {
             let _publications = self.publications.mutation_guard();
             let db = database
                 .lock()
                 .map_err(|e| AppError::Catalog(e.to_string().into()))?;
-            core_library::finalize_delete_rejected(&db.conn, &plan, &gone, failed)
+            core_library::finalize_delete_rejected(&db.conn, &plan, &gone, errors.len())
                 .map_err(library_error)?
         };
+        result.errors = errors;
         Ok(MutationReport::RejectedDeleted(result))
     }
 }
@@ -461,8 +469,6 @@ fn create_collection(
 
 fn apply(db: &mut Db, mutation: &Mutation) -> Result<(), LibError> {
     match mutation {
-        // Catalog-only, like the single `set_cull`: no `sidecar_outbox` intent is queued for a
-        // cull mark, so the next edit save is what carries rating/flag/label to the sidecar.
         Mutation::Cull { images, change } => {
             let images = ids(images);
             match change {
@@ -480,18 +486,19 @@ fn apply(db: &mut Db, mutation: &Mutation) -> Result<(), LibError> {
             }
         }
         Mutation::AddKeyword { images, name } => {
-            let tx = db.conn.transaction()?;
-            core_library::add_keyword_to_images(&tx, &ids(images), name.trim())?;
-            tx.commit()?;
-            Ok(())
+            let ids = ids(images);
+            core_library::outbox::change_metadata(&db.conn, &ids, |conn| {
+                core_library::add_keyword_to_images(conn, &ids, name.trim()).map(|_| ())
+            })
         }
         Mutation::RemoveKeyword { images, keyword_id } => {
-            let tx = db.conn.transaction()?;
-            for image in images {
-                core_library::remove_keyword_from_image(&tx, image.0, *keyword_id)?;
-            }
-            tx.commit()?;
-            Ok(())
+            let ids = ids(images);
+            core_library::outbox::change_metadata(&db.conn, &ids, |conn| {
+                for &id in &ids {
+                    core_library::remove_keyword_from_image(conn, id, *keyword_id)?;
+                }
+                Ok(())
+            })
         }
         Mutation::DeleteKeyword(id) => core_library::delete_keyword(&db.conn, *id),
         Mutation::RenameCollection { id, name } => {

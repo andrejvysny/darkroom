@@ -23,11 +23,6 @@ impl<'a> HostImportControl<'a> {
             epoch: st.publications.epoch(),
         }
     }
-
-    /// The generation this run read; later catalog writes must be fenced on it.
-    pub fn epoch(&self) -> CatalogEpoch {
-        self.epoch
-    }
 }
 
 impl ImportControl for HostImportControl<'_> {

@@ -59,7 +59,7 @@ struct Rig {
 }
 
 fn hash_of(tag: u8) -> String {
-    format!("{tag:02x}").repeat(32)
+    core_raw::hex(&core_raw::content_hash(&[tag; 64]))
 }
 
 impl Rig {
@@ -232,7 +232,11 @@ fn unedited_publish_writes_pv_and_dev_and_sweeps_embedded() {
         .write_embedded_preview(&hash_of(1), EDGE, b"emb")
         .unwrap();
     rig.start();
-    wait_until("pv", || rig.thumbs.has_preview(&hash_of(1), PV, EDGE));
+    // The preview and thumbnail are separate writes. The first can become
+    // visible while the publish worker is still writing the second.
+    wait_until("preview and canonical thumbnail", || {
+        rig.thumbs.has_preview(&hash_of(1), PV, EDGE) && rig.thumbs.has_canonical(&hash_of(1), PV)
+    });
     assert!(!rig.thumbs.has_embedded_preview(&hash_of(1), EDGE));
     assert!(rig.thumbs.has_canonical(&hash_of(1), PV));
     assert_eq!(
@@ -249,6 +253,7 @@ fn edited_publish_writes_editpv_and_edit() {
     rig.start();
     wait_until("editpv", || {
         rig.thumbs.has_edited_preview(&hash_of(1), PV, 7, EDGE)
+            && rig.thumbs.read_edited(&hash_of(1), PV, 7).is_ok()
     });
     assert_eq!(
         rig.thumbs.read_edited(&hash_of(1), PV, 7).unwrap(),
@@ -303,7 +308,7 @@ fn publication_drops_when_the_content_hash_changed_during_the_render() {
                     .conn
                     .execute(
                         "UPDATE images SET content_hash = ?1 WHERE id = 1",
-                        params![vec![0x77u8; 32]],
+                        params![&core_raw::content_hash(&[0x77; 64])[..]],
                     )
                     .unwrap();
             }

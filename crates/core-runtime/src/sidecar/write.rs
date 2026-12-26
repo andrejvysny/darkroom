@@ -17,7 +17,8 @@
 //! 2. STAGE with no gate and no catalog lock: serialize the JSON and write it to a unique hidden
 //!    temp file beside the destination (`create_new`, `.<name>.<pid>-<n>.tmp`);
 //! 3. PUBLISH under the gate (`with_current`: token still valid) with a brief catalog re-read that
-//!    must show the same path + hash + snapshot, then a single `rename(temp, final)`. Anything stale
+//!    must show the same path + hash + snapshot. Recheck the sidecar identity before replacing
+//!    it, or create a missing mirror without overwriting a concurrent arrival. Anything stale
 //!    removes the temp and returns `Retry`/`Gone`/`Unavailable` — nothing unverified ever lands.
 
 use crate::publication::{PublicationGate, SourceKey};
@@ -66,45 +67,60 @@ pub fn write_one(
         State::Live(key, snapshot) => (key, snapshot),
         State::Gone => return Ok(SidecarOutcome::Gone),
         State::Unavailable => return Ok(SidecarOutcome::Unavailable),
+        State::Invalid(why) => return Ok(SidecarOutcome::Failed(why)),
         State::Unknown => return Ok(SidecarOutcome::Retry),
     };
     let Ok(token) = gate.capture(ImageId(image_id), key.clone()) else {
         return Ok(SidecarOutcome::Retry);
     };
-    // Stage with NO lock held: serialization and the temp-file write are the slow part.
-    let staged = SidecarWrite {
-        path: core_library::staging_path(&snapshot.path),
-        sidecar: snapshot.sidecar.clone(),
+    use core_library::sidecar::Destination;
+    let destination =
+        match core_library::sidecar::check_destination(&snapshot.path, &snapshot.sidecar) {
+            Ok(dest) => dest,
+            Err(error) => return Ok(SidecarOutcome::Failed(error.to_string())),
+        };
+    // Two schedulers can observe the same edit. Validate and acknowledge an
+    // existing mirror without replacing it or touching its modification time.
+    let staged = if matches!(destination, Destination::Current(_)) {
+        None
+    } else {
+        let staged = SidecarWrite {
+            path: core_library::staging_path(&snapshot.path),
+            sidecar: snapshot.sidecar.clone(),
+        };
+        if let Err(error) = write(&staged) {
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                let _ = std::fs::remove_file(&staged.path);
+            }
+            return Ok(SidecarOutcome::Failed(error.to_string()));
+        }
+        Some(tempfile::TempPath::try_from_path(staged.path).map_err(|e| e.to_string())?)
     };
-    if let Err(error) = write(&staged) {
-        let _ = std::fs::remove_file(&staged.path);
-        return Ok(SidecarOutcome::Failed(error.to_string()));
-    }
     before_publish();
+    // A watcher notification can arrive after this worker. Check the actual
+    // photo before replacing its edit copy, independently of catalog status.
+    let path = std::path::Path::new(&key.path);
+    let source = core_library::trash::verified_identity(path, &key.hash);
     let fenced = gate.with_current(&token, || -> Result<SidecarOutcome, String> {
         match decide(read_state(db, image_id)?, &key, &snapshot) {
             Decision::Gone => Ok(SidecarOutcome::Gone),
             Decision::Unavailable => Ok(SidecarOutcome::Unavailable),
             Decision::Retry => Ok(SidecarOutcome::Retry),
-            // The only I/O under the gate is the rename itself; the catalog guard from the re-read
-            // is already released.
-            Decision::Publish => Ok(match std::fs::rename(&staged.path, &snapshot.path) {
-                Ok(()) => SidecarOutcome::Written,
+            // Only identity checks and publication remain under the gate.
+            Decision::Publish if !source.as_ref().is_ok_and(|id| id.matches(path)) => {
+                Ok(SidecarOutcome::Unavailable)
+            }
+            Decision::Publish => Ok(match destination.publish(&snapshot.path, staged) {
+                Ok(true) => SidecarOutcome::Written,
+                Ok(false) => SidecarOutcome::Retry,
                 Err(error) => SidecarOutcome::Failed(error.to_string()),
             }),
         }
     });
-    let outcome = match fenced {
+    match fenced {
         Ok(outcome) => outcome,
-        // The fence moved between capture and publish. Only a row that is really gone justifies
-        // dropping the intent; anything else re-snapshots.
         Err(_) => settle_stale(db, image_id),
-    };
-    if !matches!(outcome, Ok(SidecarOutcome::Written)) {
-        // Not published: the staged bytes are unverified — never leave them behind.
-        let _ = std::fs::remove_file(&staged.path);
     }
-    outcome
 }
 
 /// Verdict for a publication that went stale: gone / not-present rows are reported as such, anything
@@ -164,6 +180,7 @@ enum State {
     Unavailable,
     /// The catalog could not be read — undecidable, so the intent must not be dropped.
     Unknown,
+    Invalid(String),
 }
 
 /// In-fence verdict for a freshly read state against what we captured.
@@ -199,7 +216,7 @@ fn read_state(db: &Mutex<Db>, image_id: i64) -> Result<State, String> {
             Box::new(snapshot),
         )),
         Ok(None) => Ok(State::Gone),
-        Err(_) => Ok(State::Unknown),
+        Err(error) => Ok(State::Invalid(error.to_string())),
     }
 }
 
@@ -207,7 +224,7 @@ fn decide(state: State, key: &SourceKey, snapshot: &SidecarWrite) -> Decision {
     match state {
         State::Gone => Decision::Gone,
         State::Unavailable => Decision::Unavailable,
-        State::Unknown => Decision::Retry,
+        State::Unknown | State::Invalid(_) => Decision::Retry,
         State::Live(current_key, current) => {
             if &current_key != key {
                 // Bytes or path moved under us: what we gathered describes a file that no longer

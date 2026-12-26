@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex};
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Runtime};
 
 /// Cached `(image_id, clean, denoised)` full-res linear buffers backing fast denoise amount re-blends.
 type DenoiseBuffers = (i64, Arc<LinearImage>, Arc<LinearImage>);
@@ -108,6 +108,8 @@ pub struct AppState {
     pub prefetch_queue: crate::prefetch::PrefetchQueue,
     /// Memo of `(image_id, is_display_referred)` so the per-slider-move `develop_render` doesn't hit
     /// the DB to learn whether the source is a JPEG/PNG (recomputed only on image change).
+    pub watcher_sources: Mutex<std::collections::HashMap<i64, core_raw::WarmSource>>,
+    pub verified_source: Mutex<core_raw::WarmSource>,
     pub display_referred_memo: Mutex<Option<(i64, bool)>>,
     /// Single-flight guard for `hdr_merge` (a merge decodes N full-res RAWs — one at a time).
     pub hdr_running: AtomicBool,
@@ -235,10 +237,7 @@ impl AppState {
     }
 
     pub fn new<R: Runtime>(app: &AppHandle<R>) -> Result<Self, String> {
-        let data_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|e| format!("app_data_dir: {e}"))?;
+        let data_dir = crate::data_dir(app)?;
         std::fs::create_dir_all(&data_dir).map_err(|e| format!("create data dir: {e}"))?;
 
         let db = core_runtime::catalog::open_database(&data_dir.join("catalog.db"))
@@ -321,6 +320,8 @@ impl AppState {
             preview_linear_lru: Mutex::new(crate::prefetch::PreviewLru::default()),
             prefetch_gen: AtomicU64::new(0),
             prefetch_queue: crate::prefetch::PrefetchQueue::new(),
+            watcher_sources: Mutex::default(),
+            verified_source: Mutex::default(),
             display_referred_memo: Mutex::new(None),
             hdr_running: AtomicBool::new(false),
             hdr_cancel: AtomicBool::new(false),
