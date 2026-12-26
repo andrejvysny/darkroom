@@ -199,6 +199,12 @@ export function scopeFromParams(p: QueryParams): ScanScope | null {
   return any ? scope : null;
 }
 
+export function locateOriginal(row: ImageRow, selected: string): Promise<void> {
+  return invoke<void>("locate_original", {
+    imageId: row.id, source: [row.path, row.contentHash], selected,
+  });
+}
+
 export type ImageRow = {
   id: number;
   contentHash: string;

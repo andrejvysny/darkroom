@@ -392,6 +392,40 @@ impl State {
         }
         // The report itself is shown from the import view; the refresh covers failed runs too.
         let _ = application.take_import_finished();
+        if let Some(row) = self.ui_state.library.locate_original.take() {
+            let request = || -> Result<(), String> {
+                let watch = self.relink.as_ref().ok_or("Relink unavailable")?;
+                let (generation, _) = application.catalog().shared().map_err(|e| e.to_string())?;
+                if let Some(selected) = rfd::FileDialog::new()
+                    .set_title(format!("Locate {} in a watched folder", row.filename))
+                    .pick_file()
+                {
+                    watch.select(
+                        generation,
+                        core_runtime::relink::Choice {
+                            id: row.id,
+                            source: core_runtime::publication::SourceKey {
+                                path: row.path,
+                                hash: row.content_hash,
+                            },
+                            selected,
+                        },
+                    )?;
+                }
+                Ok(())
+            };
+            if let Err(error) = request() {
+                self.last_command_error = Some((error, Instant::now()));
+            }
+            changed = true;
+        }
+        if let Some(result) = self.relink.as_ref().and_then(|watch| watch.result()) {
+            match result {
+                Ok(()) => self.settings.note("Original located and verified"),
+                Err(error) => self.last_command_error = Some((error, Instant::now())),
+            }
+            changed = true;
+        }
         let relinked = self
             .relink
             .as_ref()

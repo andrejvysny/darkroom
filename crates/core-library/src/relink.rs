@@ -107,38 +107,95 @@ impl Snapshot {
                 }
                 continue;
             };
-            let Ok(identity) = crate::trash::verified_identity(Path::new(path), &row.hash) else {
-                continue;
-            };
-            let dest = crate::sidecar::sidecar_path(path);
-            let sidecar = match FileIdentity::capture(&dest) {
-                Ok(file) => match crate::sidecar::verified_copy(&dest, &row.hash) {
-                    Ok(Some((snapshot, _))) if file.matches(&dest) => Some((file, snapshot)),
-                    _ => {
-                        plan.ambiguous.push(row.id);
-                        continue;
-                    }
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(_) => {
-                    plan.ambiguous.push(row.id);
-                    continue;
-                }
-            };
-            plan.candidates.push(Candidate {
-                row,
-                new_path: path.clone(),
-                folder: *folder,
-                root: root.clone(),
-                identity,
-                sidecar,
-            });
+            plan.check_candidate(row, *folder, root, path);
+        }
+        Ok(plan)
+    }
+
+    /// An explicit selection may resolve multiple identical copies. Only
+    /// authorize the exact row shown when the picker opened, inside a watched
+    /// folder. Reuse the automatic checks for sidecars and commit-time races.
+    pub fn choose(self, id: i64, old: &str, hash: &str, selected: &Path) -> Result<Plan, LibError> {
+        let row = self
+            .rows
+            .into_iter()
+            .find(|r| r.id == id && r.path == old && r.hash == hash)
+            .ok_or_else(|| {
+                LibError::Other(
+                    "This photo changed or is outside the watched folders. Refresh and retry."
+                        .into(),
+                )
+            })?;
+        if !absent(old) {
+            return Err(LibError::Other(
+                "The original path is still occupied. No changes were made.".into(),
+            ));
+        }
+        if !selected.is_absolute()
+            || !selected.symlink_metadata()?.is_file()
+            || !crate::index::is_supported(selected)
+        {
+            return Err(LibError::Other("Choose a regular photo file.".into()));
+        }
+        let canonical = selected.canonicalize()?;
+        let (folder, root, relative) = self
+            .roots
+            .into_iter()
+            .find_map(|(id, root)| {
+                let base = Path::new(&root).canonicalize().ok()?;
+                Some((id, root, canonical.strip_prefix(base).ok()?))
+            })
+            .ok_or_else(|| LibError::Other("Choose a file inside a watched folder.".into()))?;
+        // Keep the catalog's spelling of the root (macOS /var vs /private/var).
+        let next = Path::new(&root).join(relative);
+        let path = next
+            .to_str()
+            .ok_or_else(|| LibError::Other("Unsupported filename".into()))?;
+        let mut plan = Plan::default();
+        plan.check_candidate(row, folder, &root, path);
+        if !plan.ambiguous.is_empty() {
+            return Err(LibError::Other("The selected file has a conflicting or unreadable sidecar. Preserve it for review.".into()));
+        }
+        if plan.candidates.is_empty() {
+            return Err(LibError::Other(
+                "Cannot verify this file as the missing original. Choose an exact, readable copy."
+                    .into(),
+            ));
         }
         Ok(plan)
     }
 }
 
 impl Plan {
+    fn check_candidate(&mut self, row: Original, folder: i64, root: &str, path: &str) {
+        let Ok(identity) = crate::trash::verified_identity(Path::new(path), &row.hash) else {
+            return;
+        };
+        let dest = crate::sidecar::sidecar_path(path);
+        let sidecar = match FileIdentity::capture(&dest) {
+            Ok(file) => match crate::sidecar::verified_copy(&dest, &row.hash) {
+                Ok(Some((snapshot, _))) if file.matches(&dest) => Some((file, snapshot)),
+                _ => {
+                    self.ambiguous.push(row.id);
+                    return;
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => {
+                self.ambiguous.push(row.id);
+                return;
+            }
+        };
+        self.candidates.push(Candidate {
+            row,
+            new_path: path.to_owned(),
+            folder,
+            root: root.to_owned(),
+            identity,
+            sidecar,
+        });
+    }
+
     /// Never change the image ID. Edits, history, pair links and membership
     /// all stay on that ID. A pending mirror must follow the committed path.
     pub fn apply(self, conn: &Connection) -> Result<Vec<crate::trash::TrashTarget>, LibError> {

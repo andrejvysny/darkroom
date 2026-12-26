@@ -49,8 +49,14 @@ impl PublicationFence {
         self.active.load(Ordering::SeqCst) > 0
     }
 
+    /// Background workers recheck this while holding the catalog lock before committing.
+    pub(crate) fn idle_generation(&self) -> Option<u64> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        (!self.is_active()).then_some(generation)
+    }
+
     fn snapshot<T>(&self, _guard: &MutexGuard<'_, T>) -> Option<u64> {
-        (!self.is_active()).then(|| self.generation.load(Ordering::SeqCst))
+        self.idle_generation()
     }
 
     fn is_current<T>(&self, guard: &MutexGuard<'_, T>, generation: u64) -> bool {

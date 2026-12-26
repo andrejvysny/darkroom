@@ -122,3 +122,77 @@ fn cross_root_rename_is_unique_and_keeps_identity_and_metadata() {
         row.path
     );
 }
+
+#[test]
+fn explicit_choice_resolves_duplicates_only_for_the_reviewed_missing_original() {
+    use core_runtime::relink::{choose, Choice};
+    let temp = tempfile::tempdir().unwrap();
+    let top = temp.path().canonicalize().unwrap();
+    let root = top.join("watched");
+    std::fs::create_dir(&root).unwrap();
+    let original = root.join("old.CR3");
+    let left = root.join("left.CR3");
+    let right = root.join("right.CR3");
+    let wrong = root.join("wrong.CR3");
+    let outside = top.join("outside.CR3");
+    let db = Db::open_in_memory().unwrap();
+    let folder = core_library::add_root(&db.conn, &root).unwrap();
+    let digest = core_raw::content_hash(b"original");
+    let source = SourceKey {
+        path: original.display().to_string(),
+        hash: core_raw::hex(&digest),
+    };
+    db.conn.execute("INSERT INTO images(id,path,original_filename,folder_id,file_size,status,imported_at,content_hash) VALUES(7,?1,'old.CR3',?2,8,'missing',0,?3)",params![source.path,folder,&digest[..]]).unwrap();
+    core_library::save_edit_with_intent(&db.conn, 7, 6, r#"{"exposure":1.5}"#, 123).unwrap();
+    for path in [&left, &right, &outside] {
+        std::fs::write(path, b"original").unwrap();
+    }
+    std::fs::write(&wrong, b"replaced").unwrap();
+    let db = Mutex::new(db);
+    let gate = PublicationGate::default();
+    let token = gate.capture(ImageId(7), source.clone()).unwrap();
+    assert_eq!(recover(&db, &gate, &|| false).unwrap(), 0);
+    let pick = |path: &std::path::Path, original: SourceKey| {
+        choose(
+            &db,
+            &gate,
+            &|| false,
+            Choice {
+                id: 7,
+                source: original,
+                selected: path.to_owned(),
+            },
+        )
+    };
+    assert!(pick(&wrong, source.clone()).is_err());
+    assert!(pick(&outside, source.clone()).is_err());
+    assert!(pick(
+        &right,
+        SourceKey {
+            hash: "bad".into(),
+            ..source.clone()
+        }
+    )
+    .is_err());
+    std::fs::write(&original, b"newcomer").unwrap();
+    assert!(pick(&right, source.clone()).is_err());
+    std::fs::rename(&original, top.join("kept")).unwrap();
+    let adjacent = core_library::sidecar::sidecar_path(left.to_str().unwrap());
+    std::fs::write(&adjacent, b"future").unwrap();
+    assert!(pick(&left, source.clone()).is_err());
+    assert!(gate.with_current(&token, || ()).is_ok());
+    pick(&right, source.clone()).unwrap();
+    assert!(gate.with_current(&token, || ()).is_err());
+    assert!(pick(&left, source).is_err());
+    let db = db.lock().unwrap();
+    let row = core_library::image_by_id(&db.conn, 7).unwrap().unwrap();
+    assert_eq!(row.path, right.display().to_string());
+    assert_eq!(
+        core_library::edits::get_edit(&db.conn, 7).unwrap().unwrap(),
+        r#"{"exposure":1.5}"#
+    );
+    assert_eq!(std::fs::read(adjacent).unwrap(), b"future");
+    for path in [&left, &right, &outside] {
+        assert_eq!(std::fs::read(path).unwrap(), b"original");
+    }
+}

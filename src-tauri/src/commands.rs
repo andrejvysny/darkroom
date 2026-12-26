@@ -4156,6 +4156,50 @@ pub async fn image_pair_unlink(app: AppHandle, secondary_id: i64) -> Result<(), 
     .map_err(|e| e.to_string())?
 }
 
+/// Choose one copy when an external rename leaves several possible matches.
+#[tauri::command]
+pub async fn locate_original(
+    app: AppHandle,
+    image_id: i64,
+    source: (String, String),
+    selected: String,
+) -> Result<(), String> {
+    let generation = app
+        .state::<AppState>()
+        .publication
+        .idle_generation()
+        .ok_or("Import in progress. Try locating the original when it finishes.")?;
+    crate::jobs::spawn_fallible(
+        app.clone(),
+        core_app::jobs::JobClass::UserCommand,
+        true,
+        "locate_original",
+        move || {
+            let st = app.state::<AppState>();
+            let stopped =
+                || st.workers.is_stopping() || st.publication.idle_generation() != Some(generation);
+            core_runtime::relink::choose(
+                &st.db,
+                &st.publications,
+                &stopped,
+                core_runtime::relink::Choice {
+                    id: image_id,
+                    source: core_runtime::publication::SourceKey {
+                        path: source.0,
+                        hash: source.1,
+                    },
+                    selected: selected.into(),
+                },
+            )?;
+            st.publications.with_mutation(|| st.clear_source_caches());
+            let _ = app.emit("library:changed", ());
+            Ok::<_, String>(())
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Write a sidecar (`<raw>.json`: edits + rating + keywords) next to every present RAW — migrates an
 /// existing catalog onto the durable on-disk format. Returns the count written.
 #[tauri::command]

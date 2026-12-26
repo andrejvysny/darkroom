@@ -554,6 +554,7 @@ const HANDLERS: Record<string, (p: Record<string, unknown>) => unknown> = {
           ],
         }
       : null,
+  locate_original: () => undefined,
   image_pair_unlink: () => undefined,
   dedup_scan: (p) =>
     String(p.category) === "byte" ? [DUP_GROUPS[0]] : DUP_GROUPS.slice(1, 3),
