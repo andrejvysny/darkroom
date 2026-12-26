@@ -420,6 +420,8 @@ const STATS = {
 };
 
 /** Per-image committed edit revision, as the real `edits.revision` column would report. */
+let nextExportBatch = 0;
+const exportBatches = new Set<number>();
 const mockEditRevisions = new Map<number, number>();
 
 const HANDLERS: Record<string, (p: Record<string, unknown>) => unknown> = {
@@ -737,7 +739,18 @@ const HANDLERS: Record<string, (p: Record<string, unknown>) => unknown> = {
   develop_regen_thumb: () => Date.now(),
   thumb_prioritize: () => undefined,
   develop_session: () => undefined,
-  export_image: ({ dest }) => {
+  begin_export_batch: () => {
+    exportBatches.add(++nextExportBatch);
+    return nextExportBatch;
+  },
+  end_export_batch: ({ batchId }) => {
+    exportBatches.delete(Number(batchId));
+  },
+  export_image: async ({ dest, batchId }) => {
+    await window.__darkroomBeforeExport?.(String(dest));
+    if (batchId != null && !exportBatches.has(Number(batchId))) {
+      throw new Error("Export cancelled");
+    }
     if (dest === window.__darkroomExistingExport) {
       throw new Error(`Cannot export to ${dest}. File already exists.`);
     }
@@ -1132,6 +1145,7 @@ declare global {
     __darkroomRefuseEdits?: boolean;
     /** Test one collision without touching a real destination. */
     __darkroomExistingExport?: string;
+    __darkroomBeforeExport?: (dest: string) => Promise<void>;
   }
 }
 

@@ -95,6 +95,7 @@ export default function ExportModal() {
   const [presetSel, setPresetSel] = useState("");
   const [newName, setNewName] = useState("");
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState("");
 
   // Seed from localStorage each time the modal opens.
   useEffect(() => {
@@ -179,10 +180,11 @@ export default function ExportModal() {
     if (!dir || !canExport || active.current) return;
     active.current = new AbortController();
     setBusy(true);
+    setProgress("Preparing photos…");
     setPref(LS_DIR, dir);
     setPref(LS_LAST, JSON.stringify({ template, format, quality }));
     try {
-      const results = await runExportBatch(targets, { dir, template, format, quality }, active.current.signal);
+      const results = await runExportBatch(targets, { dir, template, format, quality }, active.current.signal, setProgress);
       if (results.every((r) => r.status === "written")) close();
     } finally {
       active.current = null;
@@ -218,6 +220,7 @@ export default function ExportModal() {
             gap: 14,
           }}
         >
+          {busy && <div role="status" style={{ overflowWrap: "anywhere" }}>{progress}</div>}
           {!busy && report.length > 0 && (
             <details open>
               <summary style={{ cursor: "pointer" }}>Last export results ({report.length})</summary>
@@ -422,7 +425,12 @@ export default function ExportModal() {
           }}
         >
           <button
-            onClick={() => { if (busy) active.current?.abort(); else close(); }}
+            onClick={() => {
+              if (busy) {
+                setProgress("Stopping export…");
+                active.current?.abort();
+              } else close();
+            }}
             style={{
               border: "1px solid var(--color-line-2)",
               background: "var(--color-elev)",
@@ -430,10 +438,10 @@ export default function ExportModal() {
               borderRadius: "var(--radius-sm)",
               padding: "6px 14px",
               fontSize: 12,
-              cursor: busy ? "default" : "pointer",
+              cursor: "pointer",
             }}
           >
-            {busy ? "Stop after this photo" : "Cancel"}
+            {busy ? "Stop export" : "Cancel"}
           </button>
           <button
             onClick={doExport}

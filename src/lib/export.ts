@@ -1,4 +1,4 @@
-import { developGetEdit, exportImage, type ImageRow } from "./ipc";
+import { beginExportBatch, developGetEdit, endExportBatch, exportImage, type ImageRow } from "./ipc";
 import { developPersistence } from "./developPersistence";
 import { useAppStore } from "../store/app";
 
@@ -20,7 +20,7 @@ export interface ExportResult {
   format: ExportFormat;
   intended: string;
   actual: string | null;
-  status: "written" | "failed" | "not started";
+  status: "written" | "failed" | "cancelled" | "not started";
   reason: string | null;
 }
 
@@ -114,6 +114,7 @@ export async function runExportBatch(
   targets: ExportTarget[],
   opts: ExportOptions,
   signal?: AbortSignal,
+  onProgress?: (label: string) => void,
 ): Promise<ExportResult[]> {
   const setToast = useAppStore.getState().setToast;
   if (targets.length === 0) {
@@ -132,41 +133,72 @@ export async function runExportBatch(
     return developGetEdit(t.id, true);
   }));
   const report: ExportResult[] = [];
-  for (const [i, target] of targets.entries()) {
-    const name = previewName(target, opts.template, i + 1);
-    let unique = name;
-    for (let n = 1; used.has(unique.toLowerCase()); n++) unique = `${name}-${n}`;
-    used.add(unique.toLowerCase());
-    const intended = `${opts.dir}/${unique}.${ext}`;
-    const item: ExportResult = {
-      target, format: opts.format, intended, actual: null, status: "not started", reason: null,
-    };
-    report.push(item);
-    if (signal?.aborted) {
-      item.reason = "Batch stopped";
-      continue;
-    }
+  let batchId: number | undefined;
+  let startError: unknown;
+  if (!signal?.aborted) {
     try {
-      const input = inputs[i];
-      if (input.status === "rejected") throw input.reason;
-      await exportImage(target.id, input.value, opts.format, intended, opts.quality, [target.path, target.contentHash]);
-      item.status = "written";
-      item.actual = intended;
+      batchId = await beginExportBatch();
     } catch (error) {
-      item.status = "failed";
-      item.reason = String(error);
+      startError = error;
     }
-    setToast(`Exporting ${i + 1} / ${targets.length}…`);
+  }
+  // The token exists before enqueue. A stop racing the IPC reply still
+  // respects the worker's outcome for a file that has already been published.
+  let ending: Promise<void> | undefined;
+  const stop = () => {
+    if (batchId == null) return;
+    ending ??= endExportBatch(batchId).catch((error: unknown) => {
+      setToast(`Could not confirm Stop. ${String(error)}`);
+      ending = undefined;
+    });
+  };
+  signal?.addEventListener("abort", stop, { once: true });
+  try {
+    for (const [i, target] of targets.entries()) {
+      const name = previewName(target, opts.template, i + 1);
+      let unique = name;
+      for (let n = 1; used.has(unique.toLowerCase()); n++) unique = `${name}-${n}`;
+      used.add(unique.toLowerCase());
+      const intended = `${opts.dir}/${unique}.${ext}`;
+      const item: ExportResult = {
+        target, format: opts.format, intended, actual: null, status: "not started", reason: null,
+      };
+      report.push(item);
+      if (signal?.aborted) {
+        item.reason = "Batch stopped";
+        continue;
+      }
+      try {
+        const input = inputs[i];
+        if (input.status === "rejected") throw input.reason;
+        if (batchId == null) throw startError;
+        const progress = `${target.filename} · ${i} complete · ${targets.length - i} remaining`;
+        onProgress?.(progress);
+        await exportImage(target.id, input.value, opts.format, intended, opts.quality,
+          [target.path, target.contentHash], batchId);
+        item.status = "written";
+        item.actual = intended;
+      } catch (error) {
+        item.reason = error instanceof Error ? error.message : String(error);
+        item.status = item.reason === "Export cancelled" ? "cancelled" : "failed";
+      }
+    }
+  } finally {
+    signal?.removeEventListener("abort", stop);
+    stop();
+    await ending;
   }
   useAppStore.getState().setExportReport(report);
   const done = report.filter((r) => r.actual !== null).length;
   const failures = report.filter((r) => r.status === "failed");
-  const skipped = report.length - done - failures.length;
+  const cancelled = report.filter((r) => r.status === "cancelled").length;
+  const skipped = report.length - done - failures.length - cancelled;
   const where = opts.dir.split(/[\\/]/).pop();
   const first = failures[0];
   const summary = first
     ? `Exported ${done}, ${failures.length} failed → ${where} — ${first.target.filename} — ${first.reason}`
     : `Exported ${done} → ${where}`;
-  setToast(skipped ? `${summary} · ${skipped} not started` : summary);
+  setToast([summary, cancelled && `${cancelled} cancelled`, skipped && `${skipped} not started`]
+    .filter(Boolean).join(" · "));
   return report;
 }

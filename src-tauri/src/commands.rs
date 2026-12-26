@@ -1605,9 +1605,24 @@ fn ensure_export_destination(st: &AppState, dest: &Path) -> Result<(), String> {
     ensure_not_source(dest, &sources)
 }
 
+/// Reserve a cancellation token before any photo can enter the job queue.
+#[tauri::command]
+pub fn begin_export_batch(app: AppHandle) -> Result<u32, String> {
+    app.state::<core_runtime::export_batch::ExportBatches>()
+        .begin()
+}
+
+/// Stop an active batch, or retire its token after the last result.
+#[tauri::command]
+pub fn end_export_batch(app: AppHandle, batch_id: u32) -> Result<(), String> {
+    app.state::<core_runtime::export_batch::ExportBatches>()
+        .end(batch_id)
+}
+
 /// Export a single image at full resolution through the develop pipeline to `dest`.
 /// `format` is "png" or "jpeg". Originals are never modified.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn export_image(
     app: AppHandle,
     image_id: i64,
@@ -1616,7 +1631,14 @@ pub async fn export_image(
     dest: String,
     quality: Option<u8>,
     expected_source: Option<(String, String)>,
+    batch_id: Option<u32>,
 ) -> Result<(), String> {
+    let cancel = batch_id
+        .map(|id| {
+            app.state::<core_runtime::export_batch::ExportBatches>()
+                .flag(id)
+        })
+        .transpose()?;
     // JPEG encoder quality (1..=100); default 92 when unset. Ignored for PNG.
     let quality = quality.unwrap_or(92).clamp(1, 100);
     crate::jobs::spawn_fallible(
@@ -1626,6 +1648,20 @@ pub async fn export_image(
         "export_image",
         move || {
             let st = app.state::<AppState>();
+            let stopped = || {
+                st.workers.is_stopping()
+                    || cancel
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            };
+            let check = || {
+                if stopped() {
+                    Err("Export cancelled".to_owned())
+                } else {
+                    Ok(())
+                }
+            };
+            check()?;
             ensure_export_destination(st.inner(), Path::new(&dest))?;
             let gpu = st
                 .gpu
@@ -1663,10 +1699,12 @@ pub async fn export_image(
             let path = source.path;
             params.display_referred = core_raw::is_display(Path::new(&path));
 
+            check()?;
             let src = core_raw::source_from_verified_path(Path::new(&path), &source.content_hash)
                 .map_err(|e| e.to_string())?;
             // When denoise is enabled for this image, export from the full-res denoised source (raw-domain
             // denoise + amount blend) instead of the plain develop.
+            check()?;
             let lin = decode_develop_source(st.inner(), &src, &params)?;
             // Full-res export needs a source-sized GPU texture — fail with a clear message instead of
             // an opaque pipeline error. (Tiled/downscaled export for oversized sources is a follow-up.)
@@ -1677,7 +1715,9 @@ pub async fn export_image(
                     lin.width, lin.height
                 ));
             }
+            check()?;
             let ai_covs = required_ai_coverages(st.inner(), image_id, &params)?;
+            check()?;
             let (rgba, cw, ch) = render_linear_cropped(gpu, &lin, &params, &ai_covs)?;
 
             // Border / frame composite (solid color + optional pad-to-aspect). A CPU post-step outside
@@ -1695,6 +1735,7 @@ pub async fn export_image(
                 (rgba, cw, ch)
             };
 
+            check()?;
             let bytes = match format.to_lowercase().as_str() {
                 "png" => core_pipeline::rgba8_to_png(&rgba, ow, oh),
                 "jpeg" | "jpg" => core_pipeline::rgba8_to_jpeg(&rgba, ow, oh, quality),
@@ -1708,7 +1749,7 @@ pub async fn export_image(
                 &st.db,
                 Path::new(&dest),
                 &bytes,
-                || st.workers.is_stopping(),
+                stopped,
             )? {
                 return Err("Export cancelled".into());
             }

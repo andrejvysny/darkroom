@@ -96,3 +96,39 @@ test("the session report survives close and lets only the failed target retry", 
   });
   expect(names).toEqual(["b.CR3"]);
 });
+
+test("Stop cancels active export, retains published results and leaves later batches usable", async ({ page }) => {
+  await page.goto("/");
+  await page.waitForSelector("[data-testid=thumb-cell]");
+  const result = await page.evaluate(async () => {
+    const modulePath = "/src/lib/export.ts";
+    const { runExportBatch } = await import(modulePath);
+    const targets = ["a.CR3", "b.CR3", "c.CR3"].map((filename, i) => ({
+      id: i + 1, filename, path: `/src/${filename}`, contentHash: "fixture", captureDate: null, importedAt: 0,
+    }));
+    const controller = new AbortController();
+    const attempts: string[] = [];
+    const progress: string[] = [];
+    window.__darkroomBeforeExport = async (dest: string) => {
+      attempts.push(dest);
+      if (dest === "/out/b.jpg") {
+        controller.abort();
+        controller.abort();
+      }
+    };
+    const opts = { dir: "/out", template: "{original}", format: "jpeg", quality: 92 };
+    const report = await runExportBatch(targets, opts, controller.signal,
+      (label: string) => progress.push(label));
+    const retry = await runExportBatch([targets[2]], opts);
+    delete window.__darkroomBeforeExport;
+    return {
+      outcomes: report.map((r: { status: string }) => r.status),
+      first: report[0].actual, attempts, progress, retry: retry[0].actual,
+    };
+  });
+  expect(result.outcomes).toEqual(["written", "cancelled", "not started"]);
+  expect(result.first).toBe("/out/a.jpg");
+  expect(result.progress[1]).toContain("b.CR3 · 1 complete · 2 remaining");
+  expect(result.attempts).toEqual(["/out/a.jpg", "/out/b.jpg", "/out/c.jpg"]);
+  expect(result.retry).toBe("/out/c.jpg");
+});

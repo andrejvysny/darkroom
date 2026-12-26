@@ -1495,6 +1495,14 @@ export function imageSources(imageId: number): Promise<MergeSources | null> {
   return invoke<MergeSources | null>("image_sources", { imageId });
 }
 
+export function beginExportBatch(): Promise<number> {
+  return invoke<number>("begin_export_batch", {});
+}
+
+export function endExportBatch(batchId: number): Promise<void> {
+  return invoke<void>("end_export_batch", { batchId });
+}
+
 export function exportImage(
   imageId: number,
   params: DevelopParams,
@@ -1502,6 +1510,7 @@ export function exportImage(
   dest: string,
   quality?: number,
   expectedSource?: [string, string],
+  batchId?: number,
 ): Promise<void> {
   return invoke<void>("export_image", {
     imageId,
@@ -1510,6 +1519,7 @@ export function exportImage(
     dest,
     quality,
     expectedSource,
+    batchId,
   });
 }
 

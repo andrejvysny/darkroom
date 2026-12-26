@@ -62,6 +62,7 @@ fn data_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<std::path::P
 pub fn run() {
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
+        .manage(core_runtime::export_batch::ExportBatches::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init());
@@ -231,6 +232,8 @@ pub fn run() {
             commands::snapshot_restore,
             commands::snapshot_rename,
             commands::snapshot_delete,
+            commands::begin_export_batch,
+            commands::end_export_batch,
             commands::export_image,
             commands::cull_set_rating,
             commands::cull_set_flag,
