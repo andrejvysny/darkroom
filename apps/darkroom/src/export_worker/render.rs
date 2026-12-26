@@ -239,8 +239,8 @@ fn log_export(
     }
 }
 
-#[test]
-fn export_refuses_replaced_source_bytes() {
+#[cfg(test)]
+fn export_fixture(color: [u8; 3]) -> Option<(tempfile::TempDir, ExportDeps, ExportJob)> {
     use core_db::{rusqlite::params, Db};
     use std::{
         fs,
@@ -252,7 +252,7 @@ fn export_refuses_replaced_source_bytes() {
             if std::env::var_os("DARKROOM_REQUIRE_GPU").is_none() =>
         {
             eprintln!("No GPU available for export test");
-            return;
+            return None;
         }
         Err(e) => panic!("GPU initialization failed. {e}"),
     };
@@ -264,7 +264,7 @@ fn export_refuses_replaced_source_bytes() {
             .save(&path)
             .unwrap()
     };
-    write([255, 0, 0]);
+    write(color);
     let original = fs::read(&path).unwrap();
     let hash = core_raw::content_hash(&original);
     let db = Db::open_in_memory().unwrap();
@@ -285,7 +285,7 @@ fn export_refuses_replaced_source_bytes() {
         }),
         frozen: None,
     };
-    let mut job = ExportJob {
+    let job = ExportJob {
         dir: dir.clone(),
         items: vec![item.clone()],
         quality: 95,
@@ -299,6 +299,16 @@ fn export_refuses_replaced_source_bytes() {
         ctx,
         pipeline,
     };
+    Some((temp, deps, job))
+}
+
+#[test]
+fn export_refuses_replaced_source_bytes() {
+    use std::fs;
+    let Some((temp, deps, mut job)) = export_fixture([255, 0, 0]) else {
+        return;
+    };
+    let dir = temp.path();
     freeze(&deps.catalog, &mut job).unwrap();
     let item = &job.items[0];
     let cancel = AtomicBool::new(false);
@@ -311,7 +321,9 @@ fn export_refuses_replaced_source_bytes() {
     let control = pixel();
     assert!(control[0] > 240 && control[1] < 15);
     fs::remove_file(&out).unwrap();
-    write([0, 255, 0]);
+    image::RgbImage::from_pixel(32, 32, image::Rgb([0u8, 255, 0]))
+        .save(dir.join("source.png"))
+        .unwrap();
     let result = export_one(&deps, &job, item, &cancel);
     assert!(result.unwrap_err().contains("no longer matches"));
     assert!(!out.exists());
@@ -380,4 +392,71 @@ fn queued_photo_uses_original_edit_revision_and_rejects_an_unreadable_document()
         .unwrap();
     freeze(&catalog, &mut job).unwrap();
     assert!(job.items[1].frozen.as_ref().unwrap().is_err());
+}
+
+#[test]
+fn frozen_edit_matches_develop_pixels_including_crop_and_local_mask() {
+    use core_pipeline::{ComponentKind, LocalAdjust, Mask, MaskComponent, MaskOp};
+    let Some((dir, deps, mut job)) = export_fixture([140, 112, 90]) else {
+        return;
+    };
+    let mut edit = DevelopParams::default();
+    edit.crop.hw = 0.25;
+    edit.crop.hh = 0.375;
+    edit.masks.push(Mask {
+        name: "darken center".into(),
+        components: vec![MaskComponent {
+            kind: ComponentKind::Radial {
+                center: [0.5, 0.5],
+                radius: [0.18, 0.18],
+                angle: 0.0,
+                feather: 0.0,
+            },
+            op: MaskOp::Add,
+            invert: false,
+            feather: false,
+        }],
+        adjust: LocalAdjust {
+            exposure: -2.0,
+            ..Default::default()
+        },
+        opacity: 1.0,
+        enabled: true,
+    });
+    let id = job.items[0].image.0;
+    let (_, db) = deps.catalog.shared().unwrap();
+    let save = |json: &str, time| {
+        core_library::set_edit(&db.lock().unwrap().conn, id, 6, json, time).unwrap()
+    };
+    save(&serde_json::to_string(&edit).unwrap(), 1);
+    freeze(&deps.catalog, &mut job).unwrap();
+    // The catalog changes while an earlier batch member is rendering.
+    save(r#"{"exposure":2.0}"#, 2);
+    let item = &job.items[0];
+    let input = item.expected.as_ref().unwrap();
+    let source = crate::render_source::decode_checked(Path::new(&input.path), &input.hash).unwrap();
+    let prepared = deps.pipeline.prepare(&deps.ctx, &source).unwrap();
+    let view = crate::photo_worker::fit_view(16, 24);
+    edit.display_referred = true;
+    let render = |params: &DevelopParams| {
+        deps.pipeline
+            .render_view(&deps.ctx, &prepared, params, &view)
+            .unwrap()
+    };
+    let expected = render(&edit);
+    edit.masks.clear();
+    assert_ne!(
+        expected,
+        render(&edit),
+        "the mask must actually affect these pixels"
+    );
+    assert_eq!(
+        export_one(&deps, &job, item, &AtomicBool::new(false)).unwrap(),
+        Outcome::Written
+    );
+    let actual = image::open(dir.path().join(&item.file_name))
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(actual.dimensions(), (16, 24));
+    assert_eq!(actual.into_raw(), expected);
 }
